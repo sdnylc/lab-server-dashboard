@@ -1,0 +1,56 @@
+{
+  "nodes": ["gpu0", "gpu1", "gpu2", "gpu3", "gpu4"],
+  "bind_host": "127.0.0.1",
+  "port": 8787,
+  "refresh_seconds": 8,
+  "gpu_models": {
+    "gpu0": "4090",
+    "gpu1": "4090",
+    "gpu2": "L40",
+    "gpu3": "L40",
+    "gpu4": "H200"
+  },
+  "max_workers": 5,
+  "command_timeout_seconds": 15,
+  "slurm_timeout_seconds": 6,
+  "ssh": {
+    "enabled": true,
+    "user": "um202474315",
+    "slurm_host": "222.20.98.89",
+    "secret_file": "secrets.json",
+    "node_access": {
+      "gpu0": {
+        "host": "222.20.98.89"
+      },
+      "gpu1": {
+        "host": "222.20.98.110"
+      },
+      "gpu2": {
+        "host": "gpu2",
+        "jump_host": "222.20.98.89",
+        "mode": "proxyjump",
+        "user": "ubuntu",
+        "password_ref": "gpu_nodes_ubuntu"
+      },
+      "gpu3": {
+        "host": "gpu3",
+        "jump_host": "222.20.98.89",
+        "mode": "proxyjump",
+        "user": "ubuntu",
+        "password_ref": "gpu_nodes_ubuntu"
+      },
+      "gpu4": {
+        "host": "gpu4",
+        "jump_host": "222.20.98.89",
+        "mode": "proxyjump",
+        "user": "ubuntu",
+        "password_ref": "gpu_nodes_ubuntu"
+      }
+    },
+    "connect_timeout_seconds": 3,
+    "options": [
+      "BatchMode=yes",
+      "StrictHostKeyChecking=no"
+    ]
+  }
+}

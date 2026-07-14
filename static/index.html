@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Intrebid实验室服务器集群监控</title>
+    <script>
+      document.documentElement.dataset.theme = localStorage.getItem("lab-dashboard-theme") || "dark";
+    </script>
+    <link rel="stylesheet" href="/static/styles.css?v=13" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <h1>Intrebid实验室服务器集群监控</h1>
+      </div>
+
+      <nav class="tabs" aria-label="监控页面">
+        <button class="tab active" data-view-button="overview" type="button">总览</button>
+        <button class="tab" data-view-button="slurm" type="button">Slurm 任务</button>
+      </nav>
+
+      <div class="topbar-actions">
+        <span id="lastUpdated" class="timestamp">--</span>
+        <button id="themeToggle" class="icon-button" type="button" aria-label="切换明暗模式" title="切换明暗模式">☀</button>
+        <button id="refreshButton" class="icon-button" type="button" aria-label="刷新" title="刷新">↻</button>
+      </div>
+    </header>
+
+    <main>
+      <section id="errorBanner" class="error-banner hidden"></section>
+
+      <section class="view active" data-view="overview">
+        <section class="panel">
+          <div class="panel-header">
+            <h2>节点状态</h2>
+          </div>
+          <div class="table-wrap">
+            <table class="large-table">
+              <thead>
+                <tr>
+                  <th>节点</th>
+                  <th>状态</th>
+                  <th>CPU</th>
+                  <th>内存</th>
+                  <th>GPU</th>
+                </tr>
+              </thead>
+              <tbody id="nodeRows"></tbody>
+            </table>
+          </div>
+        </section>
+      </section>
+
+      <section class="view" data-view="slurm">
+        <section class="panel">
+          <div class="panel-header">
+            <h2>Slurm 任务</h2>
+            <span id="jobCount" class="panel-note">--</span>
+          </div>
+          <div class="table-wrap">
+            <table class="large-table">
+              <thead>
+                <tr>
+                  <th>任务 ID</th>
+                  <th>任务名</th>
+                  <th>用户</th>
+                  <th>状态</th>
+                  <th>GPU</th>
+                  <th>节点 / 原因</th>
+                  <th>运行时间</th>
+                  <th>QOS</th>
+                </tr>
+              </thead>
+              <tbody id="jobRows"></tbody>
+            </table>
+          </div>
+        </section>
+      </section>
+    </main>
+
+    <script src="/static/app.js?v=13"></script>
+  </body>
+</html>

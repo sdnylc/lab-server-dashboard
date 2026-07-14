@@ -1,0 +1,6 @@
+__pycache__/
+*.py[cod]
+
+dashboard.log
+dashboard.pid
+secrets.json

@@ -1,0 +1,314 @@
+const state = {
+  refreshMs: 8000,
+  currentView: "overview",
+  snapshot: null,
+  pollTimer: null,
+  expandedNodes: new Set(),
+};
+
+const $ = (id) => document.getElementById(id);
+
+function fmtNumber(value, digits = 1) {
+  if (value === null || value === undefined || Number.isNaN(Number(value))) return "--";
+  return Number(value).toFixed(digits).replace(/\.0$/, "");
+}
+
+function fmtPercent(value) {
+  return value === null || value === undefined ? "--" : `${fmtNumber(value, 1)}%`;
+}
+
+function fmtMemory(mb) {
+  if (mb === null || mb === undefined) return "--";
+  const value = Number(mb);
+  if (value >= 1024 * 1024) return `${fmtNumber(value / 1024 / 1024, 2)} TB`;
+  if (value >= 1024) return `${fmtNumber(value / 1024, 1)} GB`;
+  return `${fmtNumber(value, 0)} MB`;
+}
+
+function fmtTime(ts) {
+  if (!ts) return "--";
+  return new Date(ts * 1000).toLocaleString("zh-CN");
+}
+
+function escapeHtml(value) {
+  return String(value ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#039;");
+}
+
+function clsForPercent(value, warn = 85, critical = 95) {
+  if (value === null || value === undefined) return "muted";
+  if (value >= critical) return "danger";
+  if (value >= warn) return "warn";
+  return "ok";
+}
+
+function badge(text, cls = "muted") {
+  return `<span class="badge ${cls}">${escapeHtml(text)}</span>`;
+}
+
+function progress(value, warn = 85, critical = 95) {
+  const safe = Math.max(0, Math.min(100, Number(value || 0)));
+  const cls = clsForPercent(value, warn, critical);
+  return `<span class="progress"><span class="bar ${cls}"><span style="width:${safe}%"></span></span><span>${fmtPercent(value)}</span></span>`;
+}
+
+function ratioProgress(used, total) {
+  const percent = total ? (Number(used || 0) / Number(total)) * 100 : null;
+  return `<span class="ratio-progress">${progress(percent)}<strong>${used || 0}/${total || 0}</strong></span>`;
+}
+
+function resourceProgress(used, total, label) {
+  const percent = total ? (Number(used || 0) / Number(total)) * 100 : null;
+  const text = label || `${fmtNumber(used, 0)}/${fmtNumber(total, 0)}`;
+  return `<span class="ratio-progress">${progress(percent)}<strong>${escapeHtml(text)}</strong></span>`;
+}
+
+function jobStateText(stateText) {
+  const map = {
+    RUNNING: "Running",
+    PENDING: "Pending",
+    COMPLETING: "Completing",
+    COMPLETED: "Completed",
+    FAILED: "Failed",
+    CANCELLED: "Cancelled",
+    TIMEOUT: "Timeout",
+  };
+  if (!stateText) return "--";
+  return map[stateText] || String(stateText).toLowerCase().replace(/(^|[_ -])\w/g, (char) => char.toUpperCase()).replaceAll("_", " ");
+}
+
+function stateClass(stateText) {
+  if (stateText === "RUNNING") return "ok";
+  if (stateText === "PENDING") return "warn";
+  if (["FAILED", "CANCELLED", "TIMEOUT"].includes(stateText)) return "danger";
+  return "muted";
+}
+
+function nodeStateClass(stateText) {
+  const text = String(stateText || "").toLowerCase();
+  if (text.includes("down") || text.includes("fail")) return "danger";
+  if (text.includes("drain")) return "warn";
+  return "ok";
+}
+
+function gpuSpec(node) {
+  const model = node.gpu_model || "未知型号";
+  const count = node.gpu_total || 0;
+  return `${model} * ${count}`;
+}
+
+function renderUserName(user) {
+  return `<span class="highlight-user">${escapeHtml(user || "--")}</span>`;
+}
+
+function aggregateGpuJobsByUser(jobs) {
+  const usage = new Map();
+  for (const job of jobs || []) {
+    const user = job.display_user || job.user || "--";
+    const current = usage.get(user) || { gpuCount: 0, jobCount: 0 };
+    current.gpuCount += job.gpu_count || 1;
+    current.jobCount += 1;
+    usage.set(user, current);
+  }
+  return Array.from(usage.entries());
+}
+
+function renderUserGpuChips(jobs) {
+  const usage = aggregateGpuJobsByUser(jobs);
+  if (!usage.length) return `<span class="job-chip idle-chip">无运行任务</span>`;
+  return usage
+    .map(([user, item]) => `<span class="job-chip">${renderUserName(user)}<span>${item.gpuCount} GPU</span><small>${item.jobCount} 任务</small></span>`)
+    .join("");
+}
+
+function processTaskName(proc) {
+  return proc.job_name || proc.process_name || proc.job_id || "未知任务";
+}
+
+function renderGpuProcesses(processes) {
+  if (!processes?.length) return `<span class="gpu-idle">空闲</span>`;
+  return processes
+    .map((proc) => {
+      const user = proc.display_user || proc.user || "--";
+      const task = processTaskName(proc);
+      return `<div class="gpu-process">
+        ${renderUserName(user)}
+        <span class="gpu-task" title="${escapeHtml(task)}">${escapeHtml(task)}</span>
+      </div>`;
+    })
+    .join("");
+}
+
+function renderGpuDetails(node) {
+  const gpus = node.gpus || [];
+  const error = node.error
+    ? `<div class="gpu-detail-warning">实时 GPU 指标无法采集：${escapeHtml(node.error)}</div>`
+    : "";
+  if (!gpus.length) {
+    return `${error}<div class="gpu-detail-empty">暂无 GPU 明细数据</div>`;
+  }
+  return `${error}<div class="gpu-detail-grid">
+    ${gpus.map((gpu) => `<div class="gpu-detail-card">
+      <div class="gpu-detail-head">
+        <strong>GPU ${gpu.index ?? "--"}</strong>
+        <span class="panel-note">${escapeHtml(gpu.model || gpu.name || node.gpu_model || "未知型号")}</span>
+      </div>
+      <div class="gpu-detail-metrics">
+        <span>使用率 ${progress(gpu.util_percent)}</span>
+        <span>显存 ${progress(gpu.memory_percent)} <strong>${fmtMemory(gpu.memory_used_mb)} / ${fmtMemory(gpu.memory_total_mb)}</strong></span>
+      </div>
+      <div class="gpu-processes">${renderGpuProcesses(gpu.processes || [])}</div>
+    </div>`).join("")}
+  </div>`;
+}
+
+async function fetchJson(url) {
+  const response = await fetch(url, { cache: "no-store" });
+  if (!response.ok) throw new Error(`${url} 返回 ${response.status}`);
+  return response.json();
+}
+
+async function loadData() {
+  try {
+    const snapshot = await fetchJson("/api/snapshot");
+    state.snapshot = snapshot;
+    state.refreshMs = Math.max(3000, Number(snapshot.config?.refresh_seconds || 8) * 1000);
+    render();
+  } catch (error) {
+    showErrors([error.message]);
+  }
+}
+
+function render() {
+  const snapshot = state.snapshot;
+  if (!snapshot) return;
+  renderErrors(snapshot.errors || []);
+  renderNodes(snapshot);
+  renderJobs(snapshot);
+  $("lastUpdated").textContent = `更新于 ${fmtTime(snapshot.generated_at)}`;
+}
+
+function renderErrors(errors) {
+  if (!errors.length) {
+    $("errorBanner").classList.add("hidden");
+    $("errorBanner").textContent = "";
+    return;
+  }
+  showErrors(errors.slice(0, 5));
+}
+
+function showErrors(errors) {
+  const banner = $("errorBanner");
+  banner.classList.remove("hidden");
+  banner.innerHTML = errors.map(escapeHtml).join("<br>");
+}
+
+function renderNodes(snapshot) {
+  const rows = (snapshot.gpu_nodes || []).flatMap((node) => {
+    const cpu = node.slurm_cpus || {};
+    const memory = node.memory || {};
+    const expanded = state.expandedNodes.has(node.name);
+    return [
+      `<tr class="node-summary-row ${expanded ? "expanded" : ""}" data-node-name="${escapeHtml(node.name)}" tabindex="0" aria-expanded="${expanded}">
+      <td><span class="expand-caret" aria-hidden="true">${expanded ? "▾" : "▸"}</span><strong>${escapeHtml(node.name)}</strong><br><span class="panel-note node-spec">${escapeHtml(gpuSpec(node))}</span></td>
+      <td>${badge(node.state || "--", nodeStateClass(node.state))}</td>
+      <td>${resourceProgress(cpu.allocated, cpu.total)}</td>
+      <td>${resourceProgress(memory.used_mb, memory.total_mb, `${fmtMemory(memory.used_mb)} / ${fmtMemory(memory.total_mb)}`)}</td>
+      <td>${resourceProgress(node.gpu_used, node.gpu_total)}</td>
+    </tr>`,
+      `<tr class="node-user-row">
+        <td colspan="5">
+          <div class="node-user-usage">
+            <span class="usage-label">GPU 用户占用</span>
+            <span class="job-chips">${renderUserGpuChips(node.jobs || [])}</span>
+          </div>
+        </td>
+      </tr>`,
+      `<tr class="node-detail-row ${expanded ? "" : "hidden"}" data-node-detail="${escapeHtml(node.name)}">
+        <td colspan="5">
+          ${renderGpuDetails(node)}
+        </td>
+      </tr>`,
+    ];
+  });
+  $("nodeRows").innerHTML = rows.join("") || `<tr><td colspan="5" class="empty">暂无节点数据</td></tr>`;
+}
+
+function renderJobs(snapshot) {
+  const jobs = snapshot.slurm?.jobs || [];
+  $("jobCount").textContent = `${jobs.length} 个任务`;
+  const rows = jobs.map((job) => {
+    const user = job.display_user || job.user;
+    const userText = escapeHtml(user);
+    const userMarkup = user === "ChenLiu" ? `<span class="highlight-user">${userText}</span>` : userText;
+    return `<tr>
+    <td><strong>${escapeHtml(job.job_id)}</strong></td>
+    <td class="job-name-cell"><span class="job-name-text" title="${escapeHtml(job.name)}">${escapeHtml(job.name)}</span></td>
+    <td>${userMarkup}</td>
+    <td>${badge(jobStateText(job.state), stateClass(job.state))}</td>
+    <td>${job.gpu_count ?? "--"}</td>
+    <td class="wrap-cell">${escapeHtml(job.node_or_reason)}</td>
+    <td>${escapeHtml(job.elapsed)}</td>
+    <td>${escapeHtml(job.qos || "--")}</td>
+  </tr>`;
+  });
+  $("jobRows").innerHTML = rows.join("") || `<tr><td colspan="8" class="empty">当前没有运行或排队任务</td></tr>`;
+}
+
+function switchView(view) {
+  state.currentView = view;
+  document.querySelectorAll("[data-view-button]").forEach((button) => {
+    button.classList.toggle("active", button.dataset.viewButton === view);
+  });
+  document.querySelectorAll("[data-view]").forEach((section) => {
+    section.classList.toggle("active", section.dataset.view === view);
+  });
+}
+
+function setTheme(theme) {
+  document.documentElement.dataset.theme = theme;
+  localStorage.setItem("lab-dashboard-theme", theme);
+  $("themeToggle").textContent = theme === "dark" ? "☀" : "☾";
+  $("themeToggle").title = theme === "dark" ? "切换到浅色模式" : "切换到深色模式";
+  $("themeToggle").setAttribute("aria-label", $("themeToggle").title);
+}
+
+document.querySelectorAll("[data-view-button]").forEach((button) => {
+  button.addEventListener("click", () => switchView(button.dataset.viewButton));
+});
+
+$("refreshButton").addEventListener("click", loadData);
+$("themeToggle").addEventListener("click", () => {
+  const current = document.documentElement.dataset.theme || "dark";
+  setTheme(current === "dark" ? "light" : "dark");
+});
+$("nodeRows").addEventListener("click", (event) => {
+  const row = event.target.closest(".node-summary-row");
+  if (!row) return;
+  const nodeName = row.dataset.nodeName;
+  if (state.expandedNodes.has(nodeName)) {
+    state.expandedNodes.delete(nodeName);
+  } else {
+    state.expandedNodes.add(nodeName);
+  }
+  renderNodes(state.snapshot);
+});
+$("nodeRows").addEventListener("keydown", (event) => {
+  if (!["Enter", " "].includes(event.key)) return;
+  const row = event.target.closest(".node-summary-row");
+  if (!row) return;
+  event.preventDefault();
+  row.click();
+});
+setTheme(document.documentElement.dataset.theme || "dark");
+
+async function poll() {
+  await loadData();
+  state.pollTimer = setTimeout(poll, state.refreshMs);
+}
+
+poll();
