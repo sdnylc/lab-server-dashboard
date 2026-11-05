@@ -1,8 +1,12 @@
 const state = {
-  refreshMs: 8000,
   currentView: "overview",
   snapshot: null,
-  pollTimer: null,
+  jobs: [],
+  jobsUpdatedAt: null,
+  overviewErrors: [],
+  jobsErrors: [],
+  overviewLoading: false,
+  jobsLoading: false,
   expandedNodes: new Set(),
 };
 
@@ -62,7 +66,7 @@ function ratioProgress(used, total) {
 }
 
 function resourceProgress(used, total, label) {
-  const percent = total ? (Number(used || 0) / Number(total)) * 100 : null;
+  const percent = total && used != null ? (Number(used) / Number(total)) * 100 : null;
   const text = label || `${fmtNumber(used, 0)}/${fmtNumber(total, 0)}`;
   return `<span class="ratio-progress">${progress(percent)}<strong>${escapeHtml(text)}</strong></span>`;
 }
@@ -102,7 +106,7 @@ function gpuSpec(node) {
 }
 
 function renderUserName(user) {
-  return `<span class="highlight-user">${escapeHtml(user || "--")}</span>`;
+  return `<span class="${user === "ChenLiu" ? "highlight-user" : ""}">${escapeHtml(user || "--")}</span>`;
 }
 
 function aggregateGpuJobsByUser(jobs) {
@@ -110,7 +114,7 @@ function aggregateGpuJobsByUser(jobs) {
   for (const job of jobs || []) {
     const user = job.display_user || job.user || "--";
     const current = usage.get(user) || { gpuCount: 0, jobCount: 0 };
-    current.gpuCount += job.gpu_count || 1;
+    current.gpuCount += job.gpu_count ?? 0;
     current.jobCount += 1;
     usage.set(user, current);
   }
@@ -121,12 +125,12 @@ function renderUserGpuChips(jobs) {
   const usage = aggregateGpuJobsByUser(jobs);
   if (!usage.length) return `<span class="job-chip idle-chip">无运行任务</span>`;
   return usage
-    .map(([user, item]) => `<span class="job-chip">${renderUserName(user)}<span>${item.gpuCount} GPU</span><small>${item.jobCount} 任务</small></span>`)
+    .map(([user, item]) => `<span class="job-chip ${user === "ChenLiu" ? "chenliu-gpu" : ""}">${renderUserName(user)}<span>${item.gpuCount} GPU</span><small>${item.jobCount} 任务</small></span>`)
     .join("");
 }
 
 function processTaskName(proc) {
-  return proc.job_name || proc.process_name || proc.job_id || "未知任务";
+  return proc.job_name || "未关联 Slurm 任务";
 }
 
 function renderGpuProcesses(processes) {
@@ -152,7 +156,7 @@ function renderGpuDetails(node) {
     return `${error}<div class="gpu-detail-empty">暂无 GPU 明细数据</div>`;
   }
   return `${error}<div class="gpu-detail-grid">
-    ${gpus.map((gpu) => `<div class="gpu-detail-card">
+    ${gpus.map((gpu) => `<div class="gpu-detail-card ${(gpu.processes || []).some(proc => (proc.display_user || proc.user) === "ChenLiu") ? "chenliu-gpu" : ""}">
       <div class="gpu-detail-head">
         <strong>GPU ${gpu.index ?? "--"}</strong>
         <span class="panel-note">${escapeHtml(gpu.model || gpu.name || node.gpu_model || "未知型号")}</span>
@@ -172,24 +176,53 @@ async function fetchJson(url) {
   return response.json();
 }
 
-async function loadData() {
+async function loadOverview() {
+  if (state.overviewLoading) return;
+  state.overviewLoading = true;
   try {
     const snapshot = await fetchJson("/api/snapshot");
     state.snapshot = snapshot;
-    state.refreshMs = Math.max(3000, Number(snapshot.config?.refresh_seconds || 8) * 1000);
+    state.overviewErrors = snapshot.errors || [];
     render();
   } catch (error) {
-    showErrors([error.message]);
+    state.overviewErrors = [error.message];
+    renderStatus();
+  } finally {
+    state.overviewLoading = false;
+  }
+}
+
+async function loadJobs() {
+  if (state.jobsLoading) return;
+  state.jobsLoading = true;
+  try {
+    const payload = await fetchJson("/api/jobs");
+    state.jobs = payload.jobs || [];
+    state.jobsUpdatedAt = payload.generated_at;
+    state.jobsErrors = payload.errors || [];
+    renderJobs();
+    if (state.currentView === "slurm") {
+      renderStatus();
+    }
+  } catch (error) {
+    state.jobsErrors = [error.message];
+    renderStatus();
+  } finally {
+    state.jobsLoading = false;
   }
 }
 
 function render() {
   const snapshot = state.snapshot;
   if (!snapshot) return;
-  renderErrors(snapshot.errors || []);
   renderNodes(snapshot);
-  renderJobs(snapshot);
-  $("lastUpdated").textContent = `更新于 ${fmtTime(snapshot.generated_at)}`;
+  renderStatus();
+}
+
+function renderStatus() {
+  const overview = state.currentView === "overview";
+  renderErrors(overview ? state.overviewErrors : state.jobsErrors);
+  $("lastUpdated").textContent = `更新于 ${fmtTime(overview ? state.snapshot?.generated_at : state.jobsUpdatedAt)}`;
 }
 
 function renderErrors(errors) {
@@ -216,9 +249,9 @@ function renderNodes(snapshot) {
       `<tr class="node-summary-row ${expanded ? "expanded" : ""}" data-node-name="${escapeHtml(node.name)}" tabindex="0" aria-expanded="${expanded}">
       <td><span class="expand-caret" aria-hidden="true">${expanded ? "▾" : "▸"}</span><strong>${escapeHtml(node.name)}</strong><br><span class="panel-note node-spec">${escapeHtml(gpuSpec(node))}</span></td>
       <td>${badge(node.state || "--", nodeStateClass(node.state))}</td>
-      <td>${resourceProgress(cpu.allocated, cpu.total)}</td>
-      <td>${resourceProgress(memory.used_mb, memory.total_mb, `${fmtMemory(memory.used_mb)} / ${fmtMemory(memory.total_mb)}`)}</td>
       <td>${resourceProgress(node.gpu_used, node.gpu_total)}</td>
+      <td>${resourceProgress(memory.used_mb, memory.total_mb, `${fmtMemory(memory.used_mb)} / ${fmtMemory(memory.total_mb)}`)}</td>
+      <td>${resourceProgress(cpu.allocated, cpu.total)}</td>
     </tr>`,
       `<tr class="node-user-row">
         <td colspan="5">
@@ -238,8 +271,8 @@ function renderNodes(snapshot) {
   $("nodeRows").innerHTML = rows.join("") || `<tr><td colspan="5" class="empty">暂无节点数据</td></tr>`;
 }
 
-function renderJobs(snapshot) {
-  const jobs = snapshot.slurm?.jobs || [];
+function renderJobs() {
+  const jobs = state.jobs;
   $("jobCount").textContent = `${jobs.length} 个任务`;
   const rows = jobs.map((job) => {
     const user = job.display_user || job.user;
@@ -267,6 +300,8 @@ function switchView(view) {
   document.querySelectorAll("[data-view]").forEach((section) => {
     section.classList.toggle("active", section.dataset.view === view);
   });
+  if (view === "slurm") loadJobs();
+  renderStatus();
 }
 
 function setTheme(theme) {
@@ -281,7 +316,13 @@ document.querySelectorAll("[data-view-button]").forEach((button) => {
   button.addEventListener("click", () => switchView(button.dataset.viewButton));
 });
 
-$("refreshButton").addEventListener("click", loadData);
+$("refreshButton").addEventListener("click", () => {
+  if (state.currentView === "slurm") {
+    loadJobs();
+  } else {
+    loadOverview();
+  }
+});
 $("themeToggle").addEventListener("click", () => {
   const current = document.documentElement.dataset.theme || "dark";
   setTheme(current === "dark" ? "light" : "dark");
@@ -305,10 +346,7 @@ $("nodeRows").addEventListener("keydown", (event) => {
   row.click();
 });
 setTheme(document.documentElement.dataset.theme || "dark");
-
-async function poll() {
-  await loadData();
-  state.pollTimer = setTimeout(poll, state.refreshMs);
-}
-
-poll();
+loadOverview();
+loadJobs();
+setInterval(loadOverview, 60_000);
+setInterval(loadJobs, 10_000);

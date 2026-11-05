@@ -25,13 +25,13 @@ BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
 DEFAULT_CONFIG_PATH = BASE_DIR / "config.json"
 DEFAULT_SECRETS_PATH = BASE_DIR / "secrets.json"
+USER_NAMES_PATH = BASE_DIR / "user_names.json"
 EXPECT_SSH_PATH = BASE_DIR / "scripts" / "ssh_password.exp"
 
 DEFAULT_CONFIG: Dict[str, Any] = {
     "nodes": ["gpu0", "gpu1", "gpu2", "gpu3", "gpu4"],
     "bind_host": "127.0.0.1",
     "port": 8787,
-    "refresh_seconds": 8,
     "gpu_models": {
         "gpu0": "4090",
         "gpu1": "4090",
@@ -59,8 +59,10 @@ DEFAULT_CONFIG: Dict[str, Any] = {
 }
 
 STATE_LOCK = threading.Lock()
+REFRESH_LOCK = threading.Lock()
+JOBS_REFRESH_LOCK = threading.Lock()
+USER_NAMES_LOCK = threading.Lock()
 STATE: Dict[str, Any] = {"latest": None}
-STOP_EVENT = threading.Event()
 
 
 def deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
@@ -279,6 +281,15 @@ echo '===LAB_DASHBOARD:GPU==='
 nvidia-smi --query-gpu=index,name,uuid,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit --format=csv,noheader,nounits 2>&1 || true
 echo '===LAB_DASHBOARD:GPU_PROCS==='
 nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv,noheader,nounits 2>&1 || true
+echo '===LAB_DASHBOARD:GPU_PROCESS_META==='
+for pid in $(nvidia-smi --query-compute-apps=pid --format=csv,noheader,nounits 2>/dev/null | tr -d ' ' | sort -u); do
+    uid=$(ps -o uid= -p "$pid" 2>/dev/null | tr -d ' ')
+    passwd_entry=$(getent passwd "$uid" 2>/dev/null || true)
+    user=$(printf '%s' "$passwd_entry" | cut -d: -f1)
+    display_user=$(printf '%s' "$passwd_entry" | cut -d: -f5 | cut -d, -f1)
+    job_id=$(grep -Eo 'job_[0-9]+' "/proc/$pid/cgroup" 2>/dev/null | head -n 1 | cut -d_ -f2)
+    printf '%s|%s|%s|%s\n' "$pid" "$user" "$display_user" "$job_id"
+done
 echo '===LAB_DASHBOARD:PS==='
 ps -eo pid=,user:32=,etime=,comm= 2>&1 || true
 """
@@ -361,6 +372,21 @@ def parse_ps(output: str) -> Dict[int, Dict[str, Any]]:
     return processes
 
 
+def parse_gpu_process_meta(output: str) -> Dict[int, Dict[str, str]]:
+    metadata: Dict[int, Dict[str, str]] = {}
+    for line in output.splitlines():
+        parts = line.split("|", 3)
+        if len(parts) != 4 or not parts[0].strip().isdigit():
+            continue
+        pid, user, display_user, job_id = [part.strip() for part in parts]
+        metadata[int(pid)] = {
+            "user": user,
+            "display_user": display_user,
+            "job_id": job_id,
+        }
+    return metadata
+
+
 def csv_rows(output: str) -> Iterable[List[str]]:
     lines = [
         line
@@ -374,7 +400,11 @@ def csv_rows(output: str) -> Iterable[List[str]]:
     return csv.reader(lines)
 
 
-def parse_gpu_processes(output: str, ps_table: Dict[int, Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
+def parse_gpu_processes(
+    output: str,
+    ps_table: Dict[int, Dict[str, Any]],
+    process_meta: Dict[int, Dict[str, str]],
+) -> Dict[str, List[Dict[str, Any]]]:
     by_uuid: Dict[str, List[Dict[str, Any]]] = {}
     for row in csv_rows(output):
         if len(row) < 4:
@@ -384,13 +414,16 @@ def parse_gpu_processes(output: str, ps_table: Dict[int, Dict[str, Any]]) -> Dic
             continue
         pid = int(pid_text)
         ps_entry = ps_table.get(pid, {})
+        metadata = process_meta.get(pid, {})
         proc = {
             "pid": pid,
-            "user": ps_entry.get("user", "unknown"),
+            "user": metadata.get("user") or ps_entry.get("user", "unknown"),
+            "display_user": metadata.get("display_user") or metadata.get("user") or ps_entry.get("user", "unknown"),
             "elapsed": ps_entry.get("elapsed"),
             "elapsed_seconds": ps_entry.get("elapsed_seconds"),
             "process_name": os.path.basename(process_name) or ps_entry.get("process_name") or "process",
             "used_memory_mb": clean_int(used_memory),
+            "job_id": metadata.get("job_id") or None,
         }
         by_uuid.setdefault(gpu_uuid, []).append(proc)
     return by_uuid
@@ -502,8 +535,11 @@ def collect_node(node: str, config: Dict[str, Any]) -> Dict[str, Any]:
     node_data["online"] = True
     node_data["memory"] = parse_memory(sections.get("memory", ""))
     ps_table = parse_ps(sections.get("ps", ""))
-    gpu_procs = parse_gpu_processes(sections.get("gpu_procs", ""), ps_table)
+    process_meta = parse_gpu_process_meta(sections.get("gpu_process_meta", ""))
+    gpu_procs = parse_gpu_processes(sections.get("gpu_procs", ""), ps_table, process_meta)
     node_data["gpus"] = parse_gpus(sections.get("gpu", ""), gpu_procs)
+    if not node_data["gpus"]:
+        node_data["error"] = "GPU 指标不可用：" + sections.get("gpu", "无返回数据")[:300]
     return node_data
 
 
@@ -519,6 +555,12 @@ def parse_gpu_count(text: str) -> Optional[int]:
     field = (text or "").strip()
     if not field or field.lower() in {"(null)", "n/a", "none"}:
         return None
+    aggregate = re.search(r"(?:^|,)gres/gpu=(\d+)(?:,|$)", field)
+    if aggregate:
+        return int(aggregate.group(1))
+    counts = re.findall(r"(?:^|,)\s*(?:gres/)?gpu(?::[A-Za-z0-9_.-]+)?[:=](\d+)", field)
+    if counts:
+        return sum(map(int, counts))
     patterns = [
         r"gpu:[A-Za-z0-9_.-]+:(\d+)",
         r"gpu[:=](\d+)",
@@ -579,7 +621,7 @@ def parse_scontrol_nodes(config: Dict[str, Any]) -> Dict[str, Any]:
         mem_total = parse_memory_value_mb(values.get("RealMemory", ""))
         nodes[name] = {
             "name": name,
-            "state": values.get("State", "").split("+", 1)[0].lower() or None,
+            "state": values.get("State", "").lower() or None,
             "cpus": {
                 "allocated": cpu_alloc,
                 "idle": (cpu_total - cpu_alloc) if cpu_total is not None and cpu_alloc is not None else None,
@@ -603,14 +645,19 @@ def merge_slurm_nodes(sinfo_nodes: Dict[str, Dict[str, Any]], detail_nodes: Dict
     merged = {name: dict(data) for name, data in sinfo_nodes.items()}
     for name, detail in detail_nodes.items():
         base = merged.get(name, {})
+        # sinfo provides the display state (e.g. drained/draining); retain
+        # the full scontrol state, including flags, when sinfo is unavailable.
+        display_state = base.get("state") or detail.get("state")
+        cpus = dict(base.get("cpus") or {})
+        cpus.update({key: value for key, value in (detail.get("cpus") or {}).items() if value is not None})
         base.update({key: value for key, value in detail.items() if value is not None})
         if detail.get("cpus"):
-            base["cpus"] = detail["cpus"]
+            base["cpus"] = cpus
         if detail.get("memory"):
             base["memory"] = detail["memory"]
             base["memory_mb"] = detail["memory"].get("total_mb")
-        if detail.get("state"):
-            base["state"] = detail["state"]
+        if display_state:
+            base["state"] = display_state
         if detail.get("gpu_total") is not None:
             base["gpu_total"] = detail["gpu_total"]
         merged[name] = base
@@ -658,22 +705,42 @@ def parse_squeue(config: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def read_user_names() -> Dict[str, str]:
+    try:
+        with USER_NAMES_PATH.open("r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return {str(user): str(name) for user, name in data.items() if isinstance(user, str) and isinstance(name, str)} if isinstance(data, dict) else {}
+
+
+def write_user_names(names: Dict[str, str]) -> None:
+    temp_path = USER_NAMES_PATH.with_suffix(".tmp")
+    with temp_path.open("w", encoding="utf-8") as fh:
+        json.dump(names, fh, ensure_ascii=False, indent=2, sort_keys=True)
+        fh.write("\n")
+    temp_path.replace(USER_NAMES_PATH)
+
+
 def lookup_user_names(users: Iterable[str], timeout: int, config: Dict[str, Any]) -> Dict[str, str]:
     unique_users = sorted({user for user in users if user})
     if not unique_users:
         return {}
-    result = run_command(slurm_command_args(["getent", "passwd", *unique_users], config), timeout)
-    names = {user: user for user in unique_users}
-    if not result["ok"]:
-        return names
-    for line in result["stdout"].splitlines():
-        fields = line.split(":")
-        if len(fields) < 5:
-            continue
-        user = fields[0]
-        gecos = fields[4].split(",", 1)[0].strip()
-        names[user] = gecos or user
-    return names
+    with USER_NAMES_LOCK:
+        names = read_user_names()
+        missing_users = [user for user in unique_users if user not in names]
+        if missing_users:
+            result = run_command(slurm_command_args(["getent", "passwd", *missing_users], config), timeout)
+            if result["ok"]:
+                for line in result["stdout"].splitlines():
+                    fields = line.split(":")
+                    if len(fields) < 5:
+                        continue
+                    user = fields[0]
+                    gecos = fields[4].split(",", 1)[0].strip()
+                    names[user] = gecos or user
+                write_user_names(names)
+    return {user: names.get(user, user) for user in unique_users}
 
 
 def collect_slurm(config: Dict[str, Any]) -> Dict[str, Any]:
@@ -696,6 +763,23 @@ def collect_slurm(config: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def collect_jobs(config: Dict[str, Any]) -> Dict[str, Any]:
+    squeue = parse_squeue(config)
+    user_names = lookup_user_names(
+        [job.get("user", "") for job in squeue["jobs"]],
+        int(config.get("slurm_timeout_seconds", 6)),
+        config,
+    )
+    for job in squeue["jobs"]:
+        job["display_user"] = user_names.get(job.get("user", ""), job.get("user", ""))
+    return {
+        "generated_at": time.time(),
+        "jobs": squeue["jobs"],
+        "summary": squeue["summary"],
+        "errors": [squeue["error"]] if squeue.get("error") else [],
+    }
+
+
 def slurm_node_lookup(slurm_nodes: Dict[str, Dict[str, Any]], node_name: str) -> Optional[Dict[str, Any]]:
     for key in [node_name, node_name.upper(), node_name.lower()]:
         if key in slurm_nodes:
@@ -712,7 +796,7 @@ def normalize_node_name(name: str) -> str:
 
 
 def job_runs_on_node(job: Dict[str, Any], node_name: str) -> bool:
-    if job.get("state") != "RUNNING":
+    if job.get("state") not in {"RUNNING", "COMPLETING"}:
         return False
     target = normalize_node_name(node_name)
     node_field = normalize_node_name(job.get("node_or_reason", ""))
@@ -720,7 +804,22 @@ def job_runs_on_node(job: Dict[str, Any], node_name: str) -> bool:
         return False
     if node_field == target:
         return True
-    return target in {part.strip().lower() for part in re.split(r"[, ]+", node_field) if part.strip()}
+    for part in re.split(r",(?![^\[]*\])|\s+", node_field):
+        if part == target:
+            return True
+        match = re.fullmatch(r"([^\[]*)\[([^\]]+)\](.*)", part)
+        if not match:
+            continue
+        prefix, ranges, suffix = match.groups()
+        for item in ranges.split(","):
+            bounds = item.split("-", 1)
+            if not all(value.isdigit() for value in bounds):
+                continue
+            start, end = int(bounds[0]), int(bounds[-1])
+            width = len(bounds[0]) if bounds[0].startswith("0") else 0
+            if any(target == f"{prefix}{number:0{width}d}{suffix}" for number in range(start, end + 1)):
+                return True
+    return False
 
 
 def configured_gpu_model(config: Dict[str, Any], node_name: str, actual_gpus: List[Dict[str, Any]]) -> str:
@@ -780,20 +879,30 @@ def inferred_gpu_slots(total: int, jobs: List[Dict[str, Any]], model: str) -> Li
 def annotate_gpu_process_jobs(gpus: List[Dict[str, Any]], jobs: List[Dict[str, Any]]) -> None:
     jobs_by_user: Dict[str, List[Dict[str, Any]]] = {}
     for job in jobs:
-        for user_key in [job.get("user"), job.get("display_user")]:
+        for user_key in {job.get("user"), job.get("display_user")}:
             if user_key:
                 jobs_by_user.setdefault(str(user_key), []).append(job)
 
     for gpu in gpus:
         for proc in gpu.get("processes", []):
-            if proc.get("job_id") or proc.get("job_name"):
+            job = None
+            proc_job_id = str(proc.get("job_id") or "")
+            if proc_job_id:
+                for candidate in jobs:
+                    candidate_id = str(candidate.get("job_id") or "")
+                    if candidate_id == proc_job_id or candidate_id.split("_", 1)[0] == proc_job_id:
+                        job = candidate
+                        break
+            if not job and proc_job_id:
                 continue
-            candidates = jobs_by_user.get(str(proc.get("user", ""))) or jobs_by_user.get(str(proc.get("display_user", ""))) or []
-            if len(candidates) != 1:
-                continue
-            job = candidates[0]
+            if not job:
+                candidates = jobs_by_user.get(str(proc.get("user", ""))) or jobs_by_user.get(str(proc.get("display_user", ""))) or []
+                if len(candidates) != 1:
+                    continue
+                job = candidates[0]
             proc["job_id"] = job.get("job_id")
             proc["job_name"] = job.get("name")
+            proc["display_user"] = job.get("display_user") or proc.get("display_user") or proc.get("user")
 
 
 def build_gpu_nodes(nodes: List[Dict[str, Any]], slurm: Dict[str, Any], config: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -814,9 +923,10 @@ def build_gpu_nodes(nodes: List[Dict[str, Any]], slurm: Dict[str, Any], config: 
         slurm_node = slurm_node_lookup(slurm_nodes, node_name) or {}
         jobs = [job for job in slurm.get("jobs", []) if job_runs_on_node(job, node_name)]
         actual_gpus = node.get("gpus", [])
-        gpu_total = len(actual_gpus) or slurm_node.get("gpu_total") or 0
+        gpu_total = len(actual_gpus) if actual_gpus else slurm_node.get("gpu_total")
         model = configured_gpu_model(config, node_name, actual_gpus)
-        gpus = actual_gpus if actual_gpus else inferred_gpu_slots(gpu_total, jobs, model)
+        # A job's GPU count does not identify its physical GPU indices.
+        gpus = actual_gpus
         annotate_gpu_process_jobs(gpus, jobs)
         for gpu in gpus:
             gpu["node"] = display_name
@@ -829,8 +939,10 @@ def build_gpu_nodes(nodes: List[Dict[str, Any]], slurm: Dict[str, Any], config: 
                 len([gpu for gpu in actual_gpus if (gpu.get("util_percent") or 0) > 0 or gpu.get("processes")]),
             )
         gpu_used = min(gpu_used, gpu_total) if gpu_total else gpu_used
+        if not actual_gpus and slurm.get("errors"):
+            gpu_used = None
         slurm_memory = slurm_node.get("memory") or {}
-        memory = slurm_memory if slurm_memory.get("total_mb") is not None else node.get("memory", {})
+        memory = slurm_memory
         gpu_nodes.append(
             {
                 "name": display_name,
@@ -841,10 +953,11 @@ def build_gpu_nodes(nodes: List[Dict[str, Any]], slurm: Dict[str, Any], config: 
                 "error": node.get("error"),
                 "gpu_total": gpu_total,
                 "gpu_used": gpu_used,
-                "gpu_free": max(0, gpu_total - gpu_used) if gpu_total else 0,
+                "gpu_free": max(0, gpu_total - gpu_used) if gpu_total is not None and gpu_used is not None else None,
                 "gpu_model": model,
                 "cpu": node.get("cpu", {}),
                 "memory": memory,
+                "memory_source": "allocated",
                 "slurm_cpus": slurm_node.get("cpus", {}),
                 "jobs": jobs,
                 "gpus": gpus,
@@ -869,7 +982,7 @@ def collect_snapshot(config: Dict[str, Any]) -> Dict[str, Any]:
     for node in nodes:
         for gpu in node.get("gpus", []):
             for proc in gpu.get("processes", []):
-                proc["display_user"] = user_names.get(proc.get("user", ""), proc.get("user", ""))
+                proc["display_user"] = user_names.get(proc.get("user", ""), proc.get("display_user") or proc.get("user", ""))
     gpu_nodes = build_gpu_nodes(nodes, slurm, config)
     errors = []
     slurm_visible_nodes = {
@@ -885,7 +998,6 @@ def collect_snapshot(config: Dict[str, Any]) -> Dict[str, Any]:
         "collection_ms": int((time.time() - started) * 1000),
         "config": {
             "nodes": config.get("nodes", []),
-            "refresh_seconds": config.get("refresh_seconds", 8),
             "gpu_models": config.get("gpu_models", {}),
         },
         "nodes": nodes,
@@ -901,23 +1013,9 @@ def refresh_once(config: Dict[str, Any]) -> None:
         STATE["latest"] = snapshot
 
 
-def collector_loop(config: Dict[str, Any]) -> None:
-    refresh_seconds = max(3, int(config.get("refresh_seconds", 8)))
-    while not STOP_EVENT.is_set():
-        started = time.time()
-        try:
-            refresh_once(config)
-        except Exception as exc:  # pragma: no cover - keep dashboard alive on collector failure.
-            with STATE_LOCK:
-                latest = STATE.get("latest") or {}
-                latest["errors"] = latest.get("errors", []) + [f"collector: {exc!r}"]
-                latest["generated_at"] = time.time()
-                STATE["latest"] = latest
-        elapsed = time.time() - started
-        STOP_EVENT.wait(max(1, refresh_seconds - elapsed))
-
-
 class DashboardHandler(SimpleHTTPRequestHandler):
+    config: Dict[str, Any] = {}
+
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, directory=str(STATIC_DIR), **kwargs)
 
@@ -932,8 +1030,25 @@ class DashboardHandler(SimpleHTTPRequestHandler):
     def do_GET(self) -> None:
         path = urlparse(self.path).path
         if path == "/api/snapshot":
-            with STATE_LOCK:
-                payload = STATE.get("latest") or {"generated_at": None, "errors": ["collector has not run yet"]}
+            try:
+                with REFRESH_LOCK:
+                    refresh_once(self.config)
+            except Exception as exc:
+                with STATE_LOCK:
+                    payload = STATE.get("latest") or {"generated_at": None, "errors": []}
+                    payload = dict(payload)
+                    payload["errors"] = payload.get("errors", []) + [f"collector: {exc!r}"]
+            else:
+                with STATE_LOCK:
+                    payload = STATE.get("latest") or {"generated_at": None, "errors": ["snapshot unavailable"]}
+            self.send_json(payload)
+            return
+        if path == "/api/jobs":
+            try:
+                with JOBS_REFRESH_LOCK:
+                    payload = collect_jobs(self.config)
+            except Exception as exc:
+                payload = {"generated_at": None, "jobs": [], "summary": {}, "errors": [f"collector: {exc!r}"]}
             self.send_json(payload)
             return
         if path == "/healthz":
@@ -974,11 +1089,7 @@ def main() -> None:
         config["ssh"]["enabled"] = False
         config["nodes"] = [socket.gethostname().split(".")[0]]
 
-    print("Collecting initial snapshot...")
-    refresh_once(config)
-
-    thread = threading.Thread(target=collector_loop, args=(config,), daemon=True)
-    thread.start()
+    DashboardHandler.config = config
 
     host = args.host or config.get("bind_host", "127.0.0.1")
     port = args.port or int(config.get("port", 8787))
@@ -989,7 +1100,6 @@ def main() -> None:
     except KeyboardInterrupt:
         pass
     finally:
-        STOP_EVENT.set()
         server.server_close()
 
 

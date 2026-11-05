@@ -2,7 +2,6 @@
   "nodes": ["gpu0", "gpu1", "gpu2", "gpu3", "gpu4"],
   "bind_host": "127.0.0.1",
   "port": 8787,
-  "refresh_seconds": 8,
   "gpu_models": {
     "gpu0": "4090",
     "gpu1": "4090",

@@ -7,7 +7,7 @@
     <script>
       document.documentElement.dataset.theme = localStorage.getItem("lab-dashboard-theme") || "dark";
     </script>
-    <link rel="stylesheet" href="/static/styles.css?v=13" />
+    <link rel="stylesheet" href="/static/styles.css?v=16" />
   </head>
   <body>
     <header class="topbar">
@@ -41,9 +41,9 @@
                 <tr>
                   <th>节点</th>
                   <th>状态</th>
-                  <th>CPU</th>
-                  <th>内存</th>
                   <th>GPU</th>
+                  <th>内存</th>
+                  <th>CPU分配</th>
                 </tr>
               </thead>
               <tbody id="nodeRows"></tbody>
@@ -79,6 +79,6 @@
       </section>
     </main>
 
-    <script src="/static/app.js?v=13"></script>
+    <script src="/static/app.js?v=17"></script>
   </body>
 </html>

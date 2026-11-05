@@ -4,3 +4,5 @@ __pycache__/
 dashboard.log
 dashboard.pid
 secrets.json
+user_names.json
+user_names.tmp

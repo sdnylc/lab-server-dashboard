@@ -520,16 +520,29 @@ tbody tr:last-child td {
   align-items: center;
   min-height: 28px;
   padding: 0 10px;
-  border: 1px solid var(--accent);
+  border: 1px solid #f59e0b;
   border-radius: 8px;
-  background: rgba(70, 183, 169, 0.18);
-  color: var(--accent-strong);
+  background: rgba(245, 158, 11, 0.18);
+  color: #fbbf24;
   font-weight: 800;
 }
 
+.job-chip.chenliu-gpu, .gpu-detail-card.chenliu-gpu {
+  border: 2px solid #f59e0b;
+  background: rgba(245, 158, 11, 0.14);
+}
+
+.job-chip.chenliu-gpu span:not(.highlight-user) {
+  color: #fbbf24;
+}
+
 html[data-theme="light"] .highlight-user {
-  background: rgba(154, 223, 214, 0.48);
-  color: #174a47;
+  background: rgba(245, 158, 11, 0.18);
+  color: #92400e;
+}
+
+html[data-theme="light"] .job-chip.chenliu-gpu span:not(.highlight-user) {
+  color: #92400e;
 }
 
 .error-banner {

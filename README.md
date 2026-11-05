@@ -8,8 +8,7 @@
 
 - 节点总览：显示每台 GPU 节点的 Slurm 状态、CPU 分配、内存占用、GPU 使用情况和当前 GPU 用户占用。
 - Slurm 任务：显示任务 ID、任务名、用户、状态、GPU 数量、节点或排队原因、运行时间和 QOS。
-- 自动刷新：默认每 8 秒刷新一次，可在 `config.json` 中调整。
-- 手动刷新：页面右上角刷新按钮会立即重新拉取数据。
+- 总览页面每 1 分钟自动更新一次；Slurm 任务列表每 10 秒自动更新一次。刷新按钮会立即更新当前页面。
 - 明暗模式：页面右上角按钮可切换主题，设置保存在浏览器本地。
 
 这个面板不提供提交、取消、修改 Slurm 任务的接口或按钮。
@@ -19,7 +18,7 @@
 ```text
 .
 ├── server.py            # 后端服务：采集 Slurm/节点信息并提供页面与 JSON 接口
-├── config.json          # 节点、端口、刷新间隔、SSH 等配置
+├── config.json          # 节点、端口、SSH 等配置
 ├── run_background.sh    # 后台启动脚本
 ├── static/
 │   ├── index.html       # 页面结构
@@ -29,6 +28,7 @@
 ```
 
 `dashboard.log` 和 `dashboard.pid` 是后台运行时生成的文件，不属于源码；它们已在 `.gitignore` 中忽略。
+`user_names.json` 是自动维护的用户 ID 与用户名缓存；新用户首次出现时才会查询并写入该文件。
 
 ## 运行条件
 
@@ -50,7 +50,6 @@
   "nodes": ["gpu0", "gpu1", "gpu2", "gpu3", "gpu4"],
   "bind_host": "127.0.0.1",
   "port": 8787,
-  "refresh_seconds": 8,
   "gpu_models": {
     "gpu0": "4090",
     "gpu1": "4090",
@@ -86,7 +85,6 @@
 
 - `nodes`：需要展示的 GPU 节点列表。
 - `bind_host` / `port`：服务监听地址和端口。默认只绑定 `127.0.0.1`。
-- `refresh_seconds`：前端自动刷新间隔，也是后端采集间隔。
 - `gpu_models`：当节点无法返回 GPU 型号时，用这里的配置兜底展示。
 - `max_workers`：并发采集节点数量。
 - `command_timeout_seconds`：节点采集命令超时时间。
@@ -170,7 +168,8 @@ python3 server.py --host 127.0.0.1 --port 8787 --no-ssh
 ## HTTP 接口
 
 - `GET /`：监控页面。
-- `GET /api/snapshot`：当前监控快照，前端页面使用这个接口刷新数据。
+- `GET /api/snapshot`：完整监控快照，供总览页面每分钟刷新。
+- `GET /api/jobs`：Slurm 任务列表，供任务页面每 10 秒刷新。
 - `GET /healthz`：健康检查，返回 `{"ok": true}`。
 
 ## 常见问题
