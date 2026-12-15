@@ -26,6 +26,8 @@ STATIC_DIR = BASE_DIR / "static"
 DEFAULT_CONFIG_PATH = BASE_DIR / "config.json"
 DEFAULT_SECRETS_PATH = BASE_DIR / "secrets.json"
 USER_NAMES_PATH = BASE_DIR / "user_names.json"
+CHINESE_NAMES_PATH = BASE_DIR / "chinese_names.json"
+CHINESE_NAMES_LOCK = threading.Lock()
 EXPECT_SSH_PATH = BASE_DIR / "scripts" / "ssh_password.exp"
 
 DEFAULT_CONFIG: Dict[str, Any] = {
@@ -665,7 +667,7 @@ def merge_slurm_nodes(sinfo_nodes: Dict[str, Dict[str, Any]], detail_nodes: Dict
 
 
 def parse_squeue(config: Dict[str, Any]) -> Dict[str, Any]:
-    fmt = "%.18i|%.32u|%.80j|%.18T|%.16M|%.8D|%.80R|%.80b|%.20q"
+    fmt = "%.18i|%.32u|%.80j|%.18T|%.16M|%.8D|%.80R|%.80b|%.20q|%U"
     result = run_command(slurm_command_args(["squeue", "-h", "-o", fmt], config), int(config.get("slurm_timeout_seconds", 6)))
     jobs: List[Dict[str, Any]] = []
     if not result["ok"]:
@@ -683,6 +685,7 @@ def parse_squeue(config: Dict[str, Any]) -> Dict[str, Any]:
             {
                 "job_id": job_id,
                 "user": user,
+                "uid": parts[9] if len(parts) > 9 and parts[9].isdigit() else None,
                 "name": name,
                 "state": state,
                 "elapsed": elapsed,
@@ -902,6 +905,9 @@ def annotate_gpu_process_jobs(gpus: List[Dict[str, Any]], jobs: List[Dict[str, A
                 job = candidates[0]
             proc["job_id"] = job.get("job_id")
             proc["job_name"] = job.get("name")
+            # Compute nodes may report a numeric UID for the same Slurm account.
+            if job.get("user"):
+                proc["user"] = job["user"]
             proc["display_user"] = job.get("display_user") or proc.get("display_user") or proc.get("user")
 
 
@@ -979,9 +985,13 @@ def collect_snapshot(config: Dict[str, Any]) -> Dict[str, Any]:
     nodes.sort(key=lambda item: item["name"])
     slurm = collect_slurm(config)
     user_names = slurm.get("user_names", {})
+    # Resolve compute-node UIDs even when no individual job can be identified.
+    accounts = {job["uid"]: job["user"] for job in slurm["jobs"] if job.get("uid")}
     for node in nodes:
         for gpu in node.get("gpus", []):
             for proc in gpu.get("processes", []):
+                if proc.get("user") in accounts:
+                    proc["user"] = accounts[proc["user"]]
                 proc["display_user"] = user_names.get(proc.get("user", ""), proc.get("display_user") or proc.get("user", ""))
     gpu_nodes = build_gpu_nodes(nodes, slurm, config)
     errors = []
@@ -1013,6 +1023,26 @@ def refresh_once(config: Dict[str, Any]) -> None:
         STATE["latest"] = snapshot
 
 
+def chinese_names(changes=None):
+    with CHINESE_NAMES_LOCK:
+        try:
+            names = json.loads(CHINESE_NAMES_PATH.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            names = {}
+        if not isinstance(names, dict) or not all(isinstance(v, str) for v in names.values()):
+            raise ValueError("Invalid name table")
+        if changes:
+            for account, name in changes.items():
+                if name.strip():
+                    names[account] = name.strip()
+                else:
+                    names.pop(account, None)
+            temp = CHINESE_NAMES_PATH.with_suffix(".tmp")
+            temp.write_text(json.dumps(names, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            temp.replace(CHINESE_NAMES_PATH)
+        return names
+
+
 class DashboardHandler(SimpleHTTPRequestHandler):
     config: Dict[str, Any] = {}
 
@@ -1027,8 +1057,40 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             clean_path = clean_path[len("/static") :]
         return super().translate_path(clean_path)
 
+    def do_POST(self) -> None:
+        if self.path != "/api/names":
+            self.send_error(404)
+            return
+        if self.headers.get("X-Dashboard") != "names" or self.headers.get_content_type() != "application/json":
+            self.send_error(403)
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= 65536:
+                raise ValueError
+            changes = json.loads(self.rfile.read(length))
+            if not isinstance(changes, dict) or not all(
+                re.fullmatch(r"[\w.@+-]{1,128}", key) and isinstance(value, str)
+                and len(value) <= 64 and (not value.strip() or re.search(r"[\u3400-\u9fff]", value))
+                for key, value in changes.items()
+            ):
+                raise ValueError
+        except ValueError:
+            self.send_error(400)
+            return
+        self.send_names(changes)
+
+    def send_names(self, changes=None):
+        try:
+            self.send_json({"english": read_user_names(), "chinese": chinese_names(changes)})
+        except (ValueError, OSError):
+            self.send_error(500)
+
     def do_GET(self) -> None:
         path = urlparse(self.path).path
+        if path == "/api/names":
+            self.send_names()
+            return
         if path == "/api/snapshot":
             try:
                 with REFRESH_LOCK:

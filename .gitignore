@@ -6,3 +6,5 @@ dashboard.pid
 secrets.json
 user_names.json
 user_names.tmp
+chinese_names.json
+chinese_names.tmp

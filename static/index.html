@@ -7,7 +7,7 @@
     <script>
       document.documentElement.dataset.theme = localStorage.getItem("lab-dashboard-theme") || "dark";
     </script>
-    <link rel="stylesheet" href="/static/styles.css?v=16" />
+    <link rel="stylesheet" href="/static/styles.css?v=17" />
   </head>
   <body>
     <header class="topbar">
@@ -22,6 +22,7 @@
 
       <div class="topbar-actions">
         <span id="lastUpdated" class="timestamp">--</span>
+        <button id="namesButton" class="tab" type="button">姓名表</button>
         <button id="themeToggle" class="icon-button" type="button" aria-label="切换明暗模式" title="切换明暗模式">☀</button>
         <button id="refreshButton" class="icon-button" type="button" aria-label="刷新" title="刷新">↻</button>
       </div>
@@ -79,6 +80,18 @@
       </section>
     </main>
 
-    <script src="/static/app.js?v=17"></script>
+    <dialog id="namesDialog" aria-labelledby="namesTitle">
+      <form id="namesForm">
+        <h2 id="namesTitle">中英文姓名对照表</h2>
+        <p id="namesHint"></p>
+        <div id="namesRows"></div>
+        <p id="namesError" role="alert"></p>
+        <footer>
+          <button type="button" class="tab" id="namesLater">稍后再填</button>
+          <button type="submit" class="tab active" id="namesSave">保存</button>
+        </footer>
+      </form>
+    </dialog>
+    <script src="/static/app.js?v=21"></script>
   </body>
 </html>

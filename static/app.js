@@ -105,18 +105,115 @@ function gpuSpec(node) {
   return `${model} * ${count}`;
 }
 
-function renderUserName(user) {
-  return `<span class="${user === "ChenLiu" ? "highlight-user" : ""}">${escapeHtml(user || "--")}</span>`;
+const english = new Map();
+let chinese = new Map();
+const seen = new Set();
+const reminded = new Set();
+const dialog = $("namesDialog");
+let namesReady = false;
+
+function isAccount(id) {
+  return typeof id === "string" && !!id.trim() && !/^\d+$/.test(id.trim()) && !["unknown", "--", "N/A"].includes(id.trim());
+}
+
+function observeUsers(records) {
+  for (const {user, display_user} of records) {
+    if (!isAccount(user)) continue;
+    if (display_user && display_user !== user) english.set(user, display_user);
+    seen.add(user);
+  }
+  remindUsers();
+}
+
+function remindUsers() {
+  if (!namesReady || dialog.open || document.hidden) return;
+  const missing = [...seen].filter(id => isAccount(id) && !chinese.has(id) && !reminded.has(id)
+    && /[a-z]/i.test(english.get(id) || id) && !/[\u3400-\u9fff]/.test(english.get(id) || id));
+  if (missing.length) openNames(missing);
+}
+
+function openNames(ids) {
+  const rows = $("namesRows");
+  $("namesTitle").textContent = ids ? `发现 ${ids.length} 个待补全的英文名` : "中英文姓名对照表";
+  $("namesHint").textContent = "按账号分别填写中文名。留空时显示原名。";
+  $("namesError").textContent = "";
+  const accounts = [...new Set(ids || [...seen, ...english.keys(), ...chinese.keys()])].filter(isAccount);
+  rows.innerHTML = accounts.map(id => {
+    reminded.add(id);
+    return `<label><span>${escapeHtml(english.get(id) || id)}<small>${escapeHtml(id)}</small></span>
+      <input data-id="${escapeHtml(id)}" value="${escapeHtml(chinese.get(id) || "")}" maxlength="64" placeholder="中文名" autocomplete="off"></label>`;
+  }).join("");
+  rows.scrollTop = 0;
+  dialog.showModal();
+}
+
+function applyNames(data) {
+  for (const [id, name] of Object.entries(data.english)) english.set(id, name);
+  chinese = new Map(Object.entries(data.chinese));
+  namesReady = true;
+  if (state.snapshot) renderNodes(state.snapshot);
+  renderJobs();
+}
+
+async function loadNames() {
+  try {
+    applyNames(await fetchJson("/api/names"));
+    $("namesButton").textContent = "姓名表";
+    return true;
+  } catch {
+    $("namesButton").textContent = "重试姓名表";
+    return false;
+  }
+}
+
+$("namesButton").onclick = async () => {
+  if (await loadNames() && !dialog.open) openNames();
+};
+$("namesLater").onclick = () => dialog.close();
+dialog.addEventListener("close", remindUsers);
+document.addEventListener("visibilitychange", remindUsers);
+$("namesForm").onsubmit = async event => {
+  event.preventDefault();
+  const changes = new Map();
+  for (const input of $("namesRows").querySelectorAll("input")) {
+    const value = input.value.trim();
+    if (value && !/[\u3400-\u9fff]/.test(value)) {
+      $("namesError").textContent = "请输入中文名，或留空稍后填写。";
+      input.focus();
+      return;
+    }
+    if (value !== input.defaultValue) changes.set(input.dataset.id, value);
+  }
+  if (!changes.size) return dialog.close();
+  $("namesSave").disabled = true;
+  try {
+    const response = await fetch("/api/names", {
+      method: "POST", headers: {"Content-Type": "application/json", "X-Dashboard": "names"},
+      body: JSON.stringify(Object.fromEntries(changes)),
+    });
+    if (!response.ok) throw new Error();
+    applyNames(await response.json());
+    dialog.close();
+  } catch {
+    $("namesError").textContent = "保存失败，请检查本地服务后重试。";
+  } finally {
+    $("namesSave").disabled = false;
+  }
+};
+
+function renderUserName(user, id) {
+  const name = chinese.get(id) || user || "--";
+  return `<span class="${user === "ChenLiu" ? "highlight-user" : ""}" title="${escapeHtml(user)}">${escapeHtml(name)}</span>`;
 }
 
 function aggregateGpuJobsByUser(jobs) {
   const usage = new Map();
   for (const job of jobs || []) {
     const user = job.display_user || job.user || "--";
-    const current = usage.get(user) || { gpuCount: 0, jobCount: 0 };
+    const id = job.user || user;
+    const current = usage.get(id) || { user, gpuCount: 0 };
     current.gpuCount += job.gpu_count ?? 0;
-    current.jobCount += 1;
-    usage.set(user, current);
+    usage.set(id, current);
   }
   return Array.from(usage.entries());
 }
@@ -125,7 +222,7 @@ function renderUserGpuChips(jobs) {
   const usage = aggregateGpuJobsByUser(jobs);
   if (!usage.length) return `<span class="job-chip idle-chip">无运行任务</span>`;
   return usage
-    .map(([user, item]) => `<span class="job-chip ${user === "ChenLiu" ? "chenliu-gpu" : ""}">${renderUserName(user)}<span>${item.gpuCount} GPU</span><small>${item.jobCount} 任务</small></span>`)
+    .map(([id, item]) => `<span class="job-chip ${item.user === "ChenLiu" ? "chenliu-gpu" : ""}">${renderUserName(item.user, id)}<span>${item.gpuCount} GPU</span></span>`)
     .join("");
 }
 
@@ -140,7 +237,7 @@ function renderGpuProcesses(processes) {
       const user = proc.display_user || proc.user || "--";
       const task = processTaskName(proc);
       return `<div class="gpu-process">
-        ${renderUserName(user)}
+        ${renderUserName(user, proc.user)}
         <span class="gpu-task" title="${escapeHtml(task)}">${escapeHtml(task)}</span>
       </div>`;
     })
@@ -184,6 +281,9 @@ async function loadOverview() {
     state.snapshot = snapshot;
     state.overviewErrors = snapshot.errors || [];
     render();
+    observeUsers((snapshot.gpu_nodes || []).flatMap(node => [
+      ...(node.jobs || []), ...(node.gpus || []).flatMap(gpu => gpu.processes || []),
+    ]));
   } catch (error) {
     state.overviewErrors = [error.message];
     renderStatus();
@@ -201,6 +301,7 @@ async function loadJobs() {
     state.jobsUpdatedAt = payload.generated_at;
     state.jobsErrors = payload.errors || [];
     renderJobs();
+    observeUsers(state.jobs);
     if (state.currentView === "slurm") {
       renderStatus();
     }
@@ -276,8 +377,7 @@ function renderJobs() {
   $("jobCount").textContent = `${jobs.length} 个任务`;
   const rows = jobs.map((job) => {
     const user = job.display_user || job.user;
-    const userText = escapeHtml(user);
-    const userMarkup = user === "ChenLiu" ? `<span class="highlight-user">${userText}</span>` : userText;
+    const userMarkup = renderUserName(user, job.user);
     return `<tr>
     <td><strong>${escapeHtml(job.job_id)}</strong></td>
     <td class="job-name-cell"><span class="job-name-text" title="${escapeHtml(job.name)}">${escapeHtml(job.name)}</span></td>
@@ -346,6 +446,7 @@ $("nodeRows").addEventListener("keydown", (event) => {
   row.click();
 });
 setTheme(document.documentElement.dataset.theme || "dark");
+loadNames().then(remindUsers);
 loadOverview();
 loadJobs();
 setInterval(loadOverview, 60_000);
