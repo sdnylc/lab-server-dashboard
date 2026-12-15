@@ -15,23 +15,6 @@
   --shadow: 0 10px 28px rgba(0, 0, 0, 0.28);
 }
 
-html[data-theme="light"] {
-  color-scheme: light;
-  --bg: #f5f6f8;
-  --panel: #ffffff;
-  --panel-2: #f8fafc;
-  --text: #1f2933;
-  --muted: #6b7280;
-  --border: #d9dee7;
-  --line: #e8edf3;
-  --accent: #9adfd6;
-  --accent-strong: #245f5d;
-  --warn: #a15c07;
-  --danger: #b42318;
-  --ok: #1f7a4f;
-  --shadow: 0 8px 20px rgba(22, 34, 51, 0.06);
-}
-
 * {
   box-sizing: border-box;
 }
@@ -383,27 +366,28 @@ tbody tr:last-child td {
 }
 
 .job-chip {
+  --tone: 157 173 190;
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 9px;
   min-height: 32px;
-  padding: 4px 10px;
-  border: 1px solid rgba(70, 183, 169, 0.38);
+  padding: 4px 11px;
+  border: 1px solid rgb(var(--tone) / 38%);
   border-radius: 999px;
-  background: rgba(70, 183, 169, 0.12);
+  background: rgb(var(--tone) / 11%);
   color: var(--text);
+  font-weight: 600;
   line-height: 1.35;
 }
 
-.job-chip .highlight-user {
-  min-height: 24px;
-  padding: 0 8px;
-  border-radius: 999px;
-}
+.job-chip[data-count="1"] { --tone: 97 222 150; }
+.job-chip[data-count="2"] { --tone: 116 190 255; }
+.job-chip[data-count="3"] { --tone: 198 158 255; }
+.job-chip[data-count="4"] { --tone: 255 126 134; }
 
-.job-chip span:not(.highlight-user) {
-  color: var(--accent-strong);
-  font-weight: 800;
+.job-chip strong {
+  color: rgb(var(--tone));
+  font-variant-numeric: tabular-nums;
 }
 
 .idle-chip {
@@ -555,22 +539,22 @@ tbody tr:last-child td {
   font-weight: 800;
 }
 
-.job-chip.chenliu-gpu, .gpu-detail-card.chenliu-gpu {
+.gpu-detail-card.chenliu-gpu {
   border: 2px solid #f59e0b;
   background: rgba(245, 158, 11, 0.14);
 }
 
-.job-chip.chenliu-gpu span:not(.highlight-user) {
-  color: #fbbf24;
+.job-chip.chenliu-gpu {
+  border-color: #f59e0b;
+  box-shadow: inset 0 0 0 1px #f59e0b;
 }
 
-html[data-theme="light"] .highlight-user {
-  background: rgba(245, 158, 11, 0.18);
-  color: #92400e;
-}
-
-html[data-theme="light"] .job-chip.chenliu-gpu span:not(.highlight-user) {
-  color: #92400e;
+.job-chip .highlight-user {
+  min-height: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: #ffc465;
 }
 
 .error-banner {

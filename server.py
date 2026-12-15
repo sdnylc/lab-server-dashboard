@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 import os
 import re
 import shlex
@@ -14,7 +15,7 @@ import subprocess
 import threading
 import time
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
@@ -60,11 +61,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     },
 }
 
-STATE_LOCK = threading.Lock()
-REFRESH_LOCK = threading.Lock()
-JOBS_REFRESH_LOCK = threading.Lock()
 USER_NAMES_LOCK = threading.Lock()
-STATE: Dict[str, Any] = {"latest": None}
 
 
 def deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
@@ -212,7 +209,8 @@ def clean_number(value: str) -> Optional[float]:
     if text in {"", "N/A", "[N/A]", "nan"}:
         return None
     try:
-        return float(text)
+        number = float(text)
+        return number if math.isfinite(number) else None
     except ValueError:
         return None
 
@@ -235,7 +233,9 @@ def parse_memory_value_mb(value: str) -> Optional[float]:
     match = re.match(r"^([0-9.]+)([KkMmGgTt]?)$", text)
     if not match:
         return clean_number(text)
-    number = float(match.group(1))
+    number = clean_number(match.group(1))
+    if number is None:
+        return None
     unit = match.group(2).upper()
     if unit == "K":
         return number / 1024
@@ -523,6 +523,7 @@ def collect_node(node: str, config: Dict[str, Any]) -> Dict[str, Any]:
         return node_data
 
     result = run_command(node_command_args(node, config), int(config.get("command_timeout_seconds", 6)))
+    node_data["collection_ms"] = int((time.time() - started) * 1000)
     if not result["ok"]:
         node_data["error"] = result["stderr"] or f"command exited {result['returncode']}"
         return node_data
@@ -645,7 +646,8 @@ def parse_scontrol_nodes(config: Dict[str, Any]) -> Dict[str, Any]:
 
 def merge_slurm_nodes(sinfo_nodes: Dict[str, Dict[str, Any]], detail_nodes: Dict[str, Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
     merged = {name: dict(data) for name, data in sinfo_nodes.items()}
-    for name, detail in detail_nodes.items():
+    for name in sinfo_nodes.keys() | detail_nodes.keys():
+        detail = detail_nodes.get(name, {})
         base = merged.get(name, {})
         # sinfo provides the display state (e.g. drained/draining); retain
         # the full scontrol state, including flags, when sinfo is unavailable.
@@ -655,13 +657,16 @@ def merge_slurm_nodes(sinfo_nodes: Dict[str, Dict[str, Any]], detail_nodes: Dict
         base.update({key: value for key, value in detail.items() if value is not None})
         if detail.get("cpus"):
             base["cpus"] = cpus
-        if detail.get("memory"):
-            base["memory"] = detail["memory"]
-            base["memory_mb"] = detail["memory"].get("total_mb")
+        if detail.get("memory") or base.get("memory_mb") is not None:
+            memory = dict(detail.get("memory") or {})
+            total = memory.get("total_mb") or base.get("memory_mb")
+            used = memory.get("used_mb")
+            memory["total_mb"] = base["memory_mb"] = total
+            memory["percent"] = percent(used, total)
+            memory["available_mb"] = total - used if total is not None and used is not None else None
+            base["memory"] = memory
         if display_state:
             base["state"] = display_state
-        if detail.get("gpu_total") is not None:
-            base["gpu_total"] = detail["gpu_total"]
         merged[name] = base
     return merged
 
@@ -680,6 +685,8 @@ def parse_squeue(config: Dict[str, Any]) -> Dict[str, Any]:
         parts = [part.strip() for part in line.split("|")]
         if len(parts) < 9:
             continue
+        if len(parts) > 10:
+            parts = parts[:2] + ["|".join(parts[2:-7])] + parts[-7:]
         job_id, user, name, state, elapsed, nodes, node_or_reason, gres, qos = parts[:9]
         jobs.append(
             {
@@ -734,12 +741,14 @@ def lookup_user_names(users: Iterable[str], timeout: int, config: Dict[str, Any]
         missing_users = [user for user in unique_users if user not in names]
         if missing_users:
             result = run_command(slurm_command_args(["getent", "passwd", *missing_users], config), timeout)
-            if result["ok"]:
+            if result["ok"] or result.get("returncode") == 2:
                 for line in result["stdout"].splitlines():
                     fields = line.split(":")
                     if len(fields) < 5:
                         continue
                     user = fields[0]
+                    if user not in missing_users:
+                        continue
                     gecos = fields[4].split(",", 1)[0].strip()
                     names[user] = gecos or user
                 write_user_names(names)
@@ -749,20 +758,14 @@ def lookup_user_names(users: Iterable[str], timeout: int, config: Dict[str, Any]
 def collect_slurm(config: Dict[str, Any]) -> Dict[str, Any]:
     sinfo = parse_sinfo(config)
     node_details = parse_scontrol_nodes(config)
-    squeue = parse_squeue(config)
-    user_names = lookup_user_names(
-        [job.get("user", "") for job in squeue["jobs"]],
-        int(config.get("slurm_timeout_seconds", 6)),
-        config,
-    )
-    for job in squeue["jobs"]:
-        job["display_user"] = user_names.get(job.get("user", ""), job.get("user", ""))
+    queue = JOB_REFRESH.get(config)
     return {
         "nodes": merge_slurm_nodes(sinfo["nodes"], node_details["nodes"]),
-        "jobs": squeue["jobs"],
-        "summary": squeue["summary"],
-        "user_names": user_names,
-        "errors": [err for err in [sinfo.get("error"), node_details.get("error"), squeue.get("error")] if err],
+        "jobs": queue["jobs"],
+        "summary": queue["summary"],
+        "user_names": {job["user"]: job["display_user"] for job in queue["jobs"]},
+        "jobs_error": bool(queue["errors"]),
+        "errors": [err for err in (sinfo["error"], node_details["error"]) if err] + queue["errors"],
     }
 
 
@@ -820,8 +823,11 @@ def job_runs_on_node(job: Dict[str, Any], node_name: str) -> bool:
                 continue
             start, end = int(bounds[0]), int(bounds[-1])
             width = len(bounds[0]) if bounds[0].startswith("0") else 0
-            if any(target == f"{prefix}{number:0{width}d}{suffix}" for number in range(start, end + 1)):
-                return True
+            digits = re.fullmatch(re.escape(prefix) + r"(\d+)" + re.escape(suffix), target)
+            if digits:
+                number = int(digits[1])
+                if start <= number <= end and digits[1] == f"{number:0{width}d}":
+                    return True
     return False
 
 
@@ -835,74 +841,22 @@ def configured_gpu_model(config: Dict[str, Any], node_name: str, actual_gpus: Li
     return "未知型号"
 
 
-def inferred_gpu_slots(total: int, jobs: List[Dict[str, Any]], model: str) -> List[Dict[str, Any]]:
-    slots: List[Dict[str, Any]] = []
-    for index in range(max(0, total)):
-        slots.append(
-            {
-                "index": index,
-                "name": model,
-                "model": model,
-                "uuid": None,
-                "util_percent": None,
-                "memory_used_mb": None,
-                "memory_total_mb": None,
-                "memory_percent": None,
-                "temperature_c": None,
-                "power_w": None,
-                "power_limit_w": None,
-                "processes": [],
-                "source": "slurm",
-            }
-        )
-
-    cursor = 0
-    for job in jobs:
-        count = max(1, job.get("gpu_count") or 1)
-        for _ in range(count):
-            if cursor >= len(slots):
-                return slots
-            slots[cursor]["processes"].append(
-                {
-                    "pid": None,
-                    "user": job.get("display_user") or job.get("user"),
-                    "elapsed": job.get("elapsed"),
-                    "elapsed_seconds": parse_elapsed_seconds(job.get("elapsed", "")),
-                    "process_name": job.get("name") or job.get("job_id"),
-                    "job_name": job.get("name"),
-                    "used_memory_mb": None,
-                    "job_id": job.get("job_id"),
-                    "source": "slurm",
-                }
-            )
-            cursor += 1
-    return slots
-
-
 def annotate_gpu_process_jobs(gpus: List[Dict[str, Any]], jobs: List[Dict[str, Any]]) -> None:
-    jobs_by_user: Dict[str, List[Dict[str, Any]]] = {}
-    for job in jobs:
-        for user_key in {job.get("user"), job.get("display_user")}:
-            if user_key:
-                jobs_by_user.setdefault(str(user_key), []).append(job)
-
     for gpu in gpus:
         for proc in gpu.get("processes", []):
-            job = None
-            proc_job_id = str(proc.get("job_id") or "")
-            if proc_job_id:
-                for candidate in jobs:
-                    candidate_id = str(candidate.get("job_id") or "")
-                    if candidate_id == proc_job_id or candidate_id.split("_", 1)[0] == proc_job_id:
-                        job = candidate
-                        break
-            if not job and proc_job_id:
+            job_id = proc.get("job_id")
+            user = proc.get("user")
+            if job_id:
+                candidates = [job for job in jobs if job["job_id"] == job_id]
+                if not candidates:
+                    candidates = [job for job in jobs if job["job_id"].startswith(f"{job_id}_")]
+            elif user and user != "unknown" and not user.isdigit():
+                candidates = [job for job in jobs if job["user"] == user]
+            else:
                 continue
-            if not job:
-                candidates = jobs_by_user.get(str(proc.get("user", ""))) or jobs_by_user.get(str(proc.get("display_user", ""))) or []
-                if len(candidates) != 1:
-                    continue
-                job = candidates[0]
+            if len(candidates) != 1:
+                continue
+            job = candidates[0]
             proc["job_id"] = job.get("job_id")
             proc["job_name"] = job.get("name")
             # Compute nodes may report a numeric UID for the same Slurm account.
@@ -945,10 +899,9 @@ def build_gpu_nodes(nodes: List[Dict[str, Any]], slurm: Dict[str, Any], config: 
                 len([gpu for gpu in actual_gpus if (gpu.get("util_percent") or 0) > 0 or gpu.get("processes")]),
             )
         gpu_used = min(gpu_used, gpu_total) if gpu_total else gpu_used
-        if not actual_gpus and slurm.get("errors"):
+        if slurm.get("jobs_error"):
             gpu_used = None
-        slurm_memory = slurm_node.get("memory") or {}
-        memory = slurm_memory
+        memory = slurm_node.get("memory") or {}
         gpu_nodes.append(
             {
                 "name": display_name,
@@ -1017,10 +970,35 @@ def collect_snapshot(config: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def refresh_once(config: Dict[str, Any]) -> None:
-    snapshot = collect_snapshot(config)
-    with STATE_LOCK:
-        STATE["latest"] = snapshot
+class Refresh:
+    """Share one in-flight collection across simultaneous HTTP requests."""
+
+    def __init__(self, collect):
+        self.collect = collect
+        self.lock = threading.Lock()
+        self.pending = None
+
+    def get(self, config):
+        with self.lock:
+            pending = self.pending
+            if pending is None:
+                self.pending = Future()
+        if pending is not None:
+            return pending.result()
+        try:
+            result = self.collect(config)
+            self.pending.set_result(result)
+            return result
+        except Exception as exc:
+            self.pending.set_exception(exc)
+            raise
+        finally:
+            with self.lock:
+                self.pending = None
+
+
+JOB_REFRESH = Refresh(collect_jobs)
+OVERVIEW_REFRESH = Refresh(collect_snapshot)
 
 
 def chinese_names(changes=None):
@@ -1091,35 +1069,19 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         if path == "/api/names":
             self.send_names()
             return
-        if path == "/api/snapshot":
+        if path in {"/api/snapshot", "/api/jobs"}:
+            collector = JOB_REFRESH if path == "/api/jobs" else OVERVIEW_REFRESH
             try:
-                with REFRESH_LOCK:
-                    refresh_once(self.config)
+                payload = collector.get(self.config)
             except Exception as exc:
-                with STATE_LOCK:
-                    payload = STATE.get("latest") or {"generated_at": None, "errors": []}
-                    payload = dict(payload)
-                    payload["errors"] = payload.get("errors", []) + [f"collector: {exc!r}"]
-            else:
-                with STATE_LOCK:
-                    payload = STATE.get("latest") or {"generated_at": None, "errors": ["snapshot unavailable"]}
-            self.send_json(payload)
-            return
-        if path == "/api/jobs":
-            try:
-                with JOBS_REFRESH_LOCK:
-                    payload = collect_jobs(self.config)
-            except Exception as exc:
-                payload = {"generated_at": None, "jobs": [], "summary": {}, "errors": [f"collector: {exc!r}"]}
+                self.log_error("Collection failed: %r", exc)
+                self.send_error(503, "Collection failed")
+                return
             self.send_json(payload)
             return
         if path == "/healthz":
             self.send_json({"ok": True})
             return
-        if path == "/":
-            self.path = "/index.html"
-        elif path.startswith("/static/"):
-            self.path = path[len("/static") :]
         super().do_GET()
 
     def send_json(self, payload: Dict[str, Any]) -> None:

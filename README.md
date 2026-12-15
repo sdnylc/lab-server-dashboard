@@ -6,10 +6,11 @@
 
 ## 功能
 
-- 节点总览：显示每台 GPU 节点的 Slurm 状态、CPU 分配、内存占用、GPU 使用情况和当前 GPU 用户占用。
+- 节点总览：显示每台 GPU 节点的 Slurm 状态、CPU 分配、内存分配、GPU 使用情况和当前 GPU 用户占用。
 - Slurm 任务：显示任务 ID、任务名、用户、状态、GPU 数量、节点或排队原因、运行时间和 QOS。
 - 总览页面每 1 分钟自动更新一次；Slurm 任务列表每 10 秒自动更新一次。刷新按钮会立即更新当前页面。
-- 明暗模式：页面右上角按钮可切换主题，设置保存在浏览器本地。
+- 深色总览按每人每节点的 GPU 数量着色，1 卡绿色、2 卡蓝色、3 卡紫色、4 卡红色。ChenLiu 保留橘黄描边。
+- 通过姓名表维护中文名，按 Slurm 账号区分同名用户，保存在本机的 `chinese_names.json`。
 
 这个面板不提供提交、取消、修改 Slurm 任务的接口或按钮。
 
@@ -23,7 +24,8 @@
 ├── static/
 │   ├── index.html       # 页面结构
 │   ├── styles.css       # 页面样式和响应式布局
-│   └── app.js           # 前端数据请求、渲染、主题切换
+│   ├── names.js         # 姓名表和新用户提醒
+│   └── app.js           # 前端数据请求和监控渲染
 └── README.md            # 使用说明
 ```
 
@@ -126,7 +128,7 @@ http://127.0.0.1:8787
 ## 后台启动
 
 ```bash
-cd /data-nfs/gpu0/um202474315/lab-server-dashboard
+cd /Users/luanyun/lab-server-dashboard
 ./run_background.sh
 ```
 
@@ -138,7 +140,7 @@ cd /data-nfs/gpu0/um202474315/lab-server-dashboard
 停止后台服务：
 
 ```bash
-kill "$(cat dashboard.pid)"
+./run_background.sh stop
 ```
 
 查看日志：

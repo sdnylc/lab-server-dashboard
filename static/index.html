@@ -1,13 +1,10 @@
 <!doctype html>
-<html lang="zh-CN" data-theme="dark">
+<html lang="zh-CN">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Intrebid实验室服务器集群监控</title>
-    <script>
-      document.documentElement.dataset.theme = localStorage.getItem("lab-dashboard-theme") || "dark";
-    </script>
-    <link rel="stylesheet" href="/static/styles.css?v=17" />
+    <link rel="stylesheet" href="/static/styles.css?v=19" />
   </head>
   <body>
     <header class="topbar">
@@ -23,7 +20,6 @@
       <div class="topbar-actions">
         <span id="lastUpdated" class="timestamp">--</span>
         <button id="namesButton" class="tab" type="button">姓名表</button>
-        <button id="themeToggle" class="icon-button" type="button" aria-label="切换明暗模式" title="切换明暗模式">☀</button>
         <button id="refreshButton" class="icon-button" type="button" aria-label="刷新" title="刷新">↻</button>
       </div>
     </header>
@@ -92,6 +88,7 @@
         </footer>
       </form>
     </dialog>
-    <script src="/static/app.js?v=21"></script>
+    <script src="/static/names.js?v=1"></script>
+    <script src="/static/app.js?v=23"></script>
   </body>
 </html>

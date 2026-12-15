@@ -10,7 +10,14 @@ const state = {
   expandedNodes: new Set(),
 };
 
-const $ = (id) => document.getElementById(id);
+const $ = id => document.getElementById(id);
+const { observeUsers, renderUserName, init: initNames } = createNameTable({
+  $, escapeHtml, fetchJson,
+  onChange() {
+    if (state.snapshot) renderNodes(state.snapshot);
+    renderJobs();
+  },
+});
 
 function fmtNumber(value, digits = 1) {
   if (value === null || value === undefined || Number.isNaN(Number(value))) return "--";
@@ -60,11 +67,6 @@ function progress(value, warn = 85, critical = 95) {
   return `<span class="progress"><span class="bar ${cls}"><span style="width:${safe}%"></span></span><span>${fmtPercent(value)}</span></span>`;
 }
 
-function ratioProgress(used, total) {
-  const percent = total ? (Number(used || 0) / Number(total)) * 100 : null;
-  return `<span class="ratio-progress">${progress(percent)}<strong>${used || 0}/${total || 0}</strong></span>`;
-}
-
 function resourceProgress(used, total, label) {
   const percent = total && used != null ? (Number(used) / Number(total)) * 100 : null;
   const text = label || `${fmtNumber(used, 0)}/${fmtNumber(total, 0)}`;
@@ -94,6 +96,7 @@ function stateClass(stateText) {
 
 function nodeStateClass(stateText) {
   const text = String(stateText || "").toLowerCase();
+  if (!text || text.includes("unknown")) return "muted";
   if (text.includes("down") || text.includes("fail")) return "danger";
   if (text.includes("drain")) return "warn";
   return "ok";
@@ -101,128 +104,29 @@ function nodeStateClass(stateText) {
 
 function gpuSpec(node) {
   const model = node.gpu_model || "未知型号";
-  const count = node.gpu_total || 0;
+  const count = node.gpu_total ?? "--";
   return `${model} * ${count}`;
-}
-
-const english = new Map();
-let chinese = new Map();
-const seen = new Set();
-const reminded = new Set();
-const dialog = $("namesDialog");
-let namesReady = false;
-
-function isAccount(id) {
-  return typeof id === "string" && !!id.trim() && !/^\d+$/.test(id.trim()) && !["unknown", "--", "N/A"].includes(id.trim());
-}
-
-function observeUsers(records) {
-  for (const {user, display_user} of records) {
-    if (!isAccount(user)) continue;
-    if (display_user && display_user !== user) english.set(user, display_user);
-    seen.add(user);
-  }
-  remindUsers();
-}
-
-function remindUsers() {
-  if (!namesReady || dialog.open || document.hidden) return;
-  const missing = [...seen].filter(id => isAccount(id) && !chinese.has(id) && !reminded.has(id)
-    && /[a-z]/i.test(english.get(id) || id) && !/[\u3400-\u9fff]/.test(english.get(id) || id));
-  if (missing.length) openNames(missing);
-}
-
-function openNames(ids) {
-  const rows = $("namesRows");
-  $("namesTitle").textContent = ids ? `发现 ${ids.length} 个待补全的英文名` : "中英文姓名对照表";
-  $("namesHint").textContent = "按账号分别填写中文名。留空时显示原名。";
-  $("namesError").textContent = "";
-  const accounts = [...new Set(ids || [...seen, ...english.keys(), ...chinese.keys()])].filter(isAccount);
-  rows.innerHTML = accounts.map(id => {
-    reminded.add(id);
-    return `<label><span>${escapeHtml(english.get(id) || id)}<small>${escapeHtml(id)}</small></span>
-      <input data-id="${escapeHtml(id)}" value="${escapeHtml(chinese.get(id) || "")}" maxlength="64" placeholder="中文名" autocomplete="off"></label>`;
-  }).join("");
-  rows.scrollTop = 0;
-  dialog.showModal();
-}
-
-function applyNames(data) {
-  for (const [id, name] of Object.entries(data.english)) english.set(id, name);
-  chinese = new Map(Object.entries(data.chinese));
-  namesReady = true;
-  if (state.snapshot) renderNodes(state.snapshot);
-  renderJobs();
-}
-
-async function loadNames() {
-  try {
-    applyNames(await fetchJson("/api/names"));
-    $("namesButton").textContent = "姓名表";
-    return true;
-  } catch {
-    $("namesButton").textContent = "重试姓名表";
-    return false;
-  }
-}
-
-$("namesButton").onclick = async () => {
-  if (await loadNames() && !dialog.open) openNames();
-};
-$("namesLater").onclick = () => dialog.close();
-dialog.addEventListener("close", remindUsers);
-document.addEventListener("visibilitychange", remindUsers);
-$("namesForm").onsubmit = async event => {
-  event.preventDefault();
-  const changes = new Map();
-  for (const input of $("namesRows").querySelectorAll("input")) {
-    const value = input.value.trim();
-    if (value && !/[\u3400-\u9fff]/.test(value)) {
-      $("namesError").textContent = "请输入中文名，或留空稍后填写。";
-      input.focus();
-      return;
-    }
-    if (value !== input.defaultValue) changes.set(input.dataset.id, value);
-  }
-  if (!changes.size) return dialog.close();
-  $("namesSave").disabled = true;
-  try {
-    const response = await fetch("/api/names", {
-      method: "POST", headers: {"Content-Type": "application/json", "X-Dashboard": "names"},
-      body: JSON.stringify(Object.fromEntries(changes)),
-    });
-    if (!response.ok) throw new Error();
-    applyNames(await response.json());
-    dialog.close();
-  } catch {
-    $("namesError").textContent = "保存失败，请检查本地服务后重试。";
-  } finally {
-    $("namesSave").disabled = false;
-  }
-};
-
-function renderUserName(user, id) {
-  const name = chinese.get(id) || user || "--";
-  return `<span class="${user === "ChenLiu" ? "highlight-user" : ""}" title="${escapeHtml(user)}">${escapeHtml(name)}</span>`;
 }
 
 function aggregateGpuJobsByUser(jobs) {
   const usage = new Map();
   for (const job of jobs || []) {
+    if (!job.gpu_count) continue;
     const user = job.display_user || job.user || "--";
     const id = job.user || user;
     const current = usage.get(id) || { user, gpuCount: 0 };
-    current.gpuCount += job.gpu_count ?? 0;
+    current.gpuCount += job.gpu_count;
     usage.set(id, current);
   }
   return Array.from(usage.entries());
 }
 
-function renderUserGpuChips(jobs) {
+function renderUserGpuChips(jobs, unavailable) {
+  if (unavailable) return `<span class="job-chip idle-chip">任务数据暂不可用</span>`;
   const usage = aggregateGpuJobsByUser(jobs);
-  if (!usage.length) return `<span class="job-chip idle-chip">无运行任务</span>`;
+  if (!usage.length) return `<span class="job-chip idle-chip">无 GPU 分配</span>`;
   return usage
-    .map(([id, item]) => `<span class="job-chip ${item.user === "ChenLiu" ? "chenliu-gpu" : ""}">${renderUserName(item.user, id)}<span>${item.gpuCount} GPU</span></span>`)
+    .map(([id, item]) => `<span data-count="${Math.min(item.gpuCount, 4)}" class="job-chip ${item.user === "ChenLiu" ? "chenliu-gpu" : ""}">${renderUserName(item.user, id)}<strong>${item.gpuCount} GPU</strong></span>`)
     .join("");
 }
 
@@ -278,6 +182,9 @@ async function loadOverview() {
   state.overviewLoading = true;
   try {
     const snapshot = await fetchJson("/api/snapshot");
+    if (snapshot.errors?.length && !snapshot.gpu_nodes?.some(n => n.state || n.gpus?.length)) {
+      throw new Error(snapshot.errors.join(" · "));
+    }
     state.snapshot = snapshot;
     state.overviewErrors = snapshot.errors || [];
     render();
@@ -297,6 +204,7 @@ async function loadJobs() {
   state.jobsLoading = true;
   try {
     const payload = await fetchJson("/api/jobs");
+    if (payload.errors?.length) throw new Error(payload.errors.join(" · "));
     state.jobs = payload.jobs || [];
     state.jobsUpdatedAt = payload.generated_at;
     state.jobsErrors = payload.errors || [];
@@ -307,6 +215,7 @@ async function loadJobs() {
     }
   } catch (error) {
     state.jobsErrors = [error.message];
+    if (!state.jobsUpdatedAt) renderJobs();
     renderStatus();
   } finally {
     state.jobsLoading = false;
@@ -358,7 +267,7 @@ function renderNodes(snapshot) {
         <td colspan="5">
           <div class="node-user-usage">
             <span class="usage-label">GPU 用户占用</span>
-            <span class="job-chips">${renderUserGpuChips(node.jobs || [])}</span>
+            <span class="job-chips">${renderUserGpuChips(node.jobs || [], snapshot.slurm?.jobs_error)}</span>
           </div>
         </td>
       </tr>`,
@@ -373,6 +282,11 @@ function renderNodes(snapshot) {
 }
 
 function renderJobs() {
+  if (!state.jobsUpdatedAt) {
+    $("jobCount").textContent = "--";
+    $("jobRows").innerHTML = `<tr><td colspan="8" class="empty">${state.jobsErrors.length ? "任务数据暂不可用" : "正在加载任务…"}</td></tr>`;
+    return;
+  }
   const jobs = state.jobs;
   $("jobCount").textContent = `${jobs.length} 个任务`;
   const rows = jobs.map((job) => {
@@ -404,14 +318,6 @@ function switchView(view) {
   renderStatus();
 }
 
-function setTheme(theme) {
-  document.documentElement.dataset.theme = theme;
-  localStorage.setItem("lab-dashboard-theme", theme);
-  $("themeToggle").textContent = theme === "dark" ? "☀" : "☾";
-  $("themeToggle").title = theme === "dark" ? "切换到浅色模式" : "切换到深色模式";
-  $("themeToggle").setAttribute("aria-label", $("themeToggle").title);
-}
-
 document.querySelectorAll("[data-view-button]").forEach((button) => {
   button.addEventListener("click", () => switchView(button.dataset.viewButton));
 });
@@ -422,10 +328,6 @@ $("refreshButton").addEventListener("click", () => {
   } else {
     loadOverview();
   }
-});
-$("themeToggle").addEventListener("click", () => {
-  const current = document.documentElement.dataset.theme || "dark";
-  setTheme(current === "dark" ? "light" : "dark");
 });
 $("nodeRows").addEventListener("click", (event) => {
   const row = event.target.closest(".node-summary-row");
@@ -445,8 +347,7 @@ $("nodeRows").addEventListener("keydown", (event) => {
   event.preventDefault();
   row.click();
 });
-setTheme(document.documentElement.dataset.theme || "dark");
-loadNames().then(remindUsers);
+initNames();
 loadOverview();
 loadJobs();
 setInterval(loadOverview, 60_000);
