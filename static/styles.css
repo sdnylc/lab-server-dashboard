@@ -375,7 +375,7 @@ tbody tr:last-child td {
   border: 1px solid rgb(var(--tone) / 38%);
   border-radius: 999px;
   background: rgb(var(--tone) / 11%);
-  color: var(--text);
+  color: rgb(var(--tone));
   font-weight: 600;
   line-height: 1.35;
 }
@@ -386,7 +386,6 @@ tbody tr:last-child td {
 .job-chip[data-count="4"] { --tone: 255 126 134; }
 
 .job-chip strong {
-  color: rgb(var(--tone));
   font-variant-numeric: tabular-nums;
 }
 
@@ -554,7 +553,7 @@ tbody tr:last-child td {
   padding: 0;
   border: none;
   background: transparent;
-  color: #ffc465;
+  color: inherit;
 }
 
 .error-banner {
