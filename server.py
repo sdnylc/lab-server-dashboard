@@ -755,6 +755,30 @@ def lookup_user_names(users: Iterable[str], timeout: int, config: Dict[str, Any]
     return {user: names.get(user, user) for user in unique_users}
 
 
+def sync_directory(config):
+    timeout = int(config.get("slurm_timeout_seconds", 6))
+    command = ["sacctmgr", "-np", "show", "user", "format=User"]
+    result = run_command(slurm_command_args(command, config), timeout)
+    # Parsable output ends each record with a pipe, unlike the SSH banner.
+    accounts = {
+        match[1] for line in result["stdout"].splitlines()
+        if (match := re.fullmatch(r"([\w.@+-]+)\|", line.strip()))
+        and match[1] != "root" and not match[1].isdigit()
+    }
+    warnings = []
+    if not result["ok"] or not accounts:
+        warnings.append("Slurm 名单同步失败")
+    # Include lab accounts that have no Slurm association yet.
+    if config.get("ssh", {}).get("enabled", True):
+        script = """getent passwd | awk -F: '$1 ~ /^u[a-z]*[0-9]+$/ {print $1}'"""
+        login = run_command(slurm_command_args(["bash", "-c", script], config), timeout)
+        ids = {line for line in login["stdout"].splitlines() if re.fullmatch(r"u[a-z]*[0-9]+", line)}
+        if not login["ok"] or not ids:
+            warnings.append("登录节点名单同步失败")
+        accounts.update(ids)
+    return lookup_user_names(accounts, timeout, config), "，".join(warnings)
+
+
 def collect_slurm(config: Dict[str, Any]) -> Dict[str, Any]:
     sinfo = parse_sinfo(config)
     node_details = parse_scontrol_nodes(config)
@@ -1058,16 +1082,18 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             return
         self.send_names(changes)
 
-    def send_names(self, changes=None):
+    def send_names(self, changes=None, sync=False):
         try:
-            self.send_json({"english": read_user_names(), "chinese": chinese_names(changes)})
+            directory, warning = sync_directory(self.config) if sync else ({}, "")
+            self.send_json({"english": {**directory, **read_user_names()},
+                            "chinese": chinese_names(changes), "warning": warning})
         except (ValueError, OSError):
             self.send_error(500)
 
     def do_GET(self) -> None:
         path = urlparse(self.path).path
         if path == "/api/names":
-            self.send_names()
+            self.send_names(sync=urlparse(self.path).query == "sync=1")
             return
         if path in {"/api/snapshot", "/api/jobs"}:
             collector = JOB_REFRESH if path == "/api/jobs" else OVERVIEW_REFRESH

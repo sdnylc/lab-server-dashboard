@@ -6,6 +6,8 @@ function createNameTable({ $, escapeHtml, fetchJson, onChange }) {
   const reminded = new Set();
   const dialog = $("namesDialog");
   let namesReady = false;
+  let syncing = false;
+  let warning = "";
 
   function isAccount(id) {
     return typeof id === "string" && !!id.trim() && !/^\d+$/.test(id.trim()) && !["unknown", "--", "N/A"].includes(id.trim());
@@ -21,7 +23,7 @@ function createNameTable({ $, escapeHtml, fetchJson, onChange }) {
   }
 
   function remindUsers() {
-    if (!namesReady || dialog.open || document.hidden) return;
+    if (!namesReady || syncing || dialog.open || document.hidden) return;
     const missing = [...seen].filter(id => isAccount(id) && !chinese.has(id) && !reminded.has(id)
       && /[a-z]/i.test(english.get(id) || id) && !/[\u3400-\u9fff]/.test(english.get(id) || id));
     if (missing.length) openNames(missing);
@@ -30,9 +32,13 @@ function createNameTable({ $, escapeHtml, fetchJson, onChange }) {
   function openNames(ids) {
     const rows = $("namesRows");
     $("namesTitle").textContent = ids ? `发现 ${ids.length} 个待补全的英文名` : "中英文姓名对照表";
-    $("namesHint").textContent = "按账号分别填写中文名。留空时显示原名。";
-    $("namesError").textContent = "";
+    $("namesError").textContent = ids ? "" : warning;
     const accounts = [...new Set(ids || [...seen, ...english.keys(), ...chinese.keys()])].filter(isAccount);
+    accounts.sort((a, b) => Number(chinese.has(a)) - Number(chinese.has(b))
+      || (english.get(a) || a).localeCompare(english.get(b) || b));
+    const filled = accounts.filter(id => chinese.has(id)).length;
+    $("namesHint").textContent = ids ? "按账号分别填写中文名。留空时显示原名。"
+      : `共 ${accounts.length} 人 · 已填写 ${filled} 人 · 待补全 ${accounts.length - filled} 人`;
     rows.innerHTML = accounts.map(id => {
       reminded.add(id);
       return `<label><span>${escapeHtml(english.get(id) || id)}<small>${escapeHtml(id)}</small></span>
@@ -49,9 +55,11 @@ function createNameTable({ $, escapeHtml, fetchJson, onChange }) {
     onChange();
   }
 
-  async function loadNames() {
+  async function loadNames(sync = false) {
     try {
-      applyNames(await fetchJson("/api/names"));
+      const data = await fetchJson(sync ? "/api/names?sync=1" : "/api/names");
+      warning = data.warning;
+      applyNames(data);
       $("namesButton").textContent = "姓名表";
       return true;
     } catch {
@@ -61,7 +69,13 @@ function createNameTable({ $, escapeHtml, fetchJson, onChange }) {
   }
 
   $("namesButton").onclick = async () => {
-    if (await loadNames() && !dialog.open) openNames();
+    syncing = true;
+    $("namesButton").disabled = true;
+    $("namesButton").textContent = "同步中…";
+    const loaded = await loadNames(true);
+    syncing = false;
+    $("namesButton").disabled = false;
+    if (loaded && !dialog.open) openNames();
   };
   $("namesLater").onclick = () => dialog.close();
   dialog.addEventListener("close", remindUsers);
