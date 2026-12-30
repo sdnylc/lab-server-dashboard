@@ -282,16 +282,24 @@ free -m 2>&1 || true
 echo '===LAB_DASHBOARD:GPU==='
 nvidia-smi --query-gpu=index,name,uuid,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit --format=csv,noheader,nounits 2>&1 || true
 echo '===LAB_DASHBOARD:GPU_PROCS==='
-nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv,noheader,nounits 2>&1 || true
+gpu_procs=$(nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv,noheader,nounits 2>&1 || true)
+printf '%s\n' "$gpu_procs"
 echo '===LAB_DASHBOARD:GPU_PROCESS_META==='
-for pid in $(nvidia-smi --query-compute-apps=pid --format=csv,noheader,nounits 2>/dev/null | tr -d ' ' | sort -u); do
+missing_job=0
+for pid in $(printf '%s\n' "$gpu_procs" | awk -F, '$2 ~ /^ *[0-9]+ *$/ {{print $2+0}}' | sort -u); do
     uid=$(ps -o uid= -p "$pid" 2>/dev/null | tr -d ' ')
+    [ -n "$uid" ] || continue
     passwd_entry=$(getent passwd "$uid" 2>/dev/null || true)
     user=$(printf '%s' "$passwd_entry" | cut -d: -f1)
     display_user=$(printf '%s' "$passwd_entry" | cut -d: -f5 | cut -d, -f1)
     job_id=$(grep -Eo 'job_[0-9]+' "/proc/$pid/cgroup" 2>/dev/null | head -n 1 | cut -d_ -f2)
+    [ -n "$job_id" ] || missing_job=1
     printf '%s|%s|%s|%s\n' "$pid" "$user" "$display_user" "$job_id"
 done
+if [ "$missing_job" = 1 ]; then
+    echo '===LAB_DASHBOARD:SLURM_PIDS==='
+    timeout 2s scontrol listpids 2>/dev/null || true
+fi
 echo '===LAB_DASHBOARD:PS==='
 ps -eo pid=,user:32=,etime=,comm= 2>&1 || true
 """
@@ -374,7 +382,7 @@ def parse_ps(output: str) -> Dict[int, Dict[str, Any]]:
     return processes
 
 
-def parse_gpu_process_meta(output: str) -> Dict[int, Dict[str, str]]:
+def parse_gpu_process_meta(output: str, slurm_pids: str = "") -> Dict[int, Dict[str, str]]:
     metadata: Dict[int, Dict[str, str]] = {}
     for line in output.splitlines():
         parts = line.split("|", 3)
@@ -386,6 +394,12 @@ def parse_gpu_process_meta(output: str) -> Dict[int, Dict[str, str]]:
             "display_user": display_user,
             "job_id": job_id,
         }
+    for line in slurm_pids.splitlines():
+        fields = line.split()
+        if len(fields) >= 2 and fields[0].isdigit() and fields[1].isdigit():
+            entry = metadata.setdefault(int(fields[0]), {})
+            if not entry.get("job_id"):
+                entry["job_id"] = fields[1]
     return metadata
 
 
@@ -538,7 +552,7 @@ def collect_node(node: str, config: Dict[str, Any]) -> Dict[str, Any]:
     node_data["online"] = True
     node_data["memory"] = parse_memory(sections.get("memory", ""))
     ps_table = parse_ps(sections.get("ps", ""))
-    process_meta = parse_gpu_process_meta(sections.get("gpu_process_meta", ""))
+    process_meta = parse_gpu_process_meta(sections.get("gpu_process_meta", ""), sections.get("slurm_pids", ""))
     gpu_procs = parse_gpu_processes(sections.get("gpu_procs", ""), ps_table, process_meta)
     node_data["gpus"] = parse_gpus(sections.get("gpu", ""), gpu_procs)
     if not node_data["gpus"]:
@@ -779,11 +793,36 @@ def sync_directory(config):
     return lookup_user_names(accounts, timeout, config), "，".join(warnings)
 
 
+def gpu_allocations(output):
+    allocations = {}
+    job_id = None
+    for line in output.splitlines():
+        header = re.match(r"\s*JobId=(\S+)", line)
+        if header:
+            job_id = header[1]
+            continue
+        node = re.match(r"\s*Nodes=(\S+).*?\sGRES=(\S+)", line)
+        if not node or not job_id:
+            continue
+        for indices in re.findall(r"\bgpu:[^(),]*\(IDX:([\d,-]+)\)", node[2]):
+            for part in indices.split(","):
+                bounds = part.split("-", 1)
+                if not all(n.isdigit() for n in bounds):
+                    continue
+                first, last = int(bounds[0]), int(bounds[-1])
+                if first <= last < 1024:
+                    allocations.setdefault(node[1].lower(), {}).setdefault(job_id, set()).update(range(first, last + 1))
+    return {node: {key: sorted(ids) for key, ids in jobs.items()} for node, jobs in allocations.items()}
+
+
 def collect_slurm(config: Dict[str, Any]) -> Dict[str, Any]:
     sinfo = parse_sinfo(config)
     node_details = parse_scontrol_nodes(config)
     queue = JOB_REFRESH.get(config)
+    details = run_command(slurm_command_args(["scontrol", "show", "job", "-d"], config),
+                          int(config.get("slurm_timeout_seconds", 6)))
     return {
+        "allocations": gpu_allocations(details["stdout"]) if details["ok"] else None,
         "nodes": merge_slurm_nodes(sinfo["nodes"], node_details["nodes"]),
         "jobs": queue["jobs"],
         "summary": queue["summary"],
@@ -875,7 +914,10 @@ def annotate_gpu_process_jobs(gpus: List[Dict[str, Any]], jobs: List[Dict[str, A
                 if not candidates:
                     candidates = [job for job in jobs if job["job_id"].startswith(f"{job_id}_")]
             elif user and user != "unknown" and not user.isdigit():
-                candidates = [job for job in jobs if job["user"] == user]
+                candidates = [job for job in jobs if job["user"] == user and job.get("gpu_count") != 0]
+                gpu_jobs = [job for job in candidates if job.get("gpu_count")]
+                if gpu_jobs:
+                    candidates = gpu_jobs
             else:
                 continue
             if len(candidates) != 1:
@@ -912,7 +954,23 @@ def build_gpu_nodes(nodes: List[Dict[str, Any]], slurm: Dict[str, Any], config: 
         # A job's GPU count does not identify its physical GPU indices.
         gpus = actual_gpus
         annotate_gpu_process_jobs(gpus, jobs)
+        allocations = (slurm.get("allocations") or {}).get(node_name.lower(), {})
+        by_id = {j["job_id"]: j for j in jobs}
+        complete = (slurm.get("allocations") is not None and not slurm.get("jobs_error")
+                    and all(len(allocations.get(j["job_id"], [])) >= (j.get("gpu_count") or 0) for j in jobs))
         for gpu in gpus:
+            gpu["allocated_jobs"] = []
+            for job_id, indices in allocations.items():
+                if gpu["index"] in indices:
+                    job = by_id.get(job_id, {})
+                    gpu["allocated_jobs"].append(dict(job_id=job_id, job_name=job.get("name"),
+                                                      user=job.get("user"), display_user=job.get("display_user")))
+            if gpu.get("processes") or (gpu.get("util_percent") or 0) > 0:
+                gpu["status"] = "active"
+            elif gpu["allocated_jobs"]:
+                gpu["status"] = "allocated"
+            else:
+                gpu["status"] = "idle" if complete else "unknown"
             gpu["node"] = display_name
             gpu.setdefault("model", model)
             gpu.setdefault("source", "nvidia")
@@ -920,7 +978,7 @@ def build_gpu_nodes(nodes: List[Dict[str, Any]], slurm: Dict[str, Any], config: 
         if actual_gpus:
             gpu_used = max(
                 gpu_used,
-                len([gpu for gpu in actual_gpus if (gpu.get("util_percent") or 0) > 0 or gpu.get("processes")]),
+                sum(gpu["status"] in {"active", "allocated"} for gpu in actual_gpus),
             )
         gpu_used = min(gpu_used, gpu_total) if gpu_total else gpu_used
         if slurm.get("jobs_error"):

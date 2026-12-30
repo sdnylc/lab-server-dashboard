@@ -130,19 +130,24 @@ function renderUserGpuChips(jobs, unavailable) {
     .join("");
 }
 
-function processTaskName(proc) {
-  return proc.job_name || "未关联 Slurm 任务";
-}
-
 function renderGpuProcesses(processes) {
-  if (!processes?.length) return `<span class="gpu-idle">空闲</span>`;
-  return processes
-    .map((proc) => {
+  if (!processes?.length) return "";
+  const tasks = new Map();
+  for (const proc of processes) {
+    const key = proc.job_id ? `job:${proc.job_id}` : `pid:${proc.pid}`;
+    if (!tasks.has(key) || proc.job_name) tasks.set(key, proc);
+  }
+  return [...tasks.values()]
+    .map((proc, _, rows) => {
       const user = proc.display_user || proc.user || "--";
-      const task = processTaskName(proc);
+      const sameName = rows.some(other => other !== proc && other.user === proc.user && other.job_name === proc.job_name);
+      const task = proc.job_name
+        ? proc.job_name + (sameName ? ` #${proc.job_id}` : "")
+        : proc.job_id ? `任务 #${proc.job_id}` : `${proc.process_name || "进程"} · PID ${proc.pid}`;
+      const title = proc.job_name ? `${proc.job_name} · Job ID ${proc.job_id}` : task;
       return `<div class="gpu-process">
         ${renderUserName(user, proc.user)}
-        <span class="gpu-task" title="${escapeHtml(task)}">${escapeHtml(task)}</span>
+        <span class="gpu-task" title="${escapeHtml(title)}">${escapeHtml(task)}</span>
       </div>`;
     })
     .join("");
@@ -157,17 +162,22 @@ function renderGpuDetails(node) {
     return `${error}<div class="gpu-detail-empty">暂无 GPU 明细数据</div>`;
   }
   return `${error}<div class="gpu-detail-grid">
-    ${gpus.map((gpu) => `<div class="gpu-detail-card ${(gpu.processes || []).some(proc => (proc.display_user || proc.user) === "ChenLiu") ? "chenliu-gpu" : ""}">
+    ${gpus.map((gpu) => {
+      const entries = [...(gpu.allocated_jobs || []), ...(gpu.processes || [])];
+      const status = {active: ["使用中", "ok"], allocated: ["已分配", "warn"], idle: ["空闲", "muted"]};
+      return `<div class="gpu-detail-card ${entries.some(proc => (proc.display_user || proc.user) === "ChenLiu") ? "chenliu-gpu" : ""}">
       <div class="gpu-detail-head">
         <strong>GPU ${gpu.index ?? "--"}</strong>
+        ${badge(...(status[gpu.status] || ["分配信息暂不可用", "muted"]))}
         <span class="panel-note">${escapeHtml(gpu.model || gpu.name || node.gpu_model || "未知型号")}</span>
       </div>
       <div class="gpu-detail-metrics">
         <span>使用率 ${progress(gpu.util_percent)}</span>
         <span>显存 ${progress(gpu.memory_percent)} <strong>${fmtMemory(gpu.memory_used_mb)} / ${fmtMemory(gpu.memory_total_mb)}</strong></span>
       </div>
-      <div class="gpu-processes">${renderGpuProcesses(gpu.processes || [])}</div>
-    </div>`).join("")}
+      <div class="gpu-processes">${renderGpuProcesses(entries)}</div>
+    </div>`;
+    }).join("")}
   </div>`;
 }
 

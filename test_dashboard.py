@@ -7,6 +7,28 @@ import server
 
 
 class DashboardTests(unittest.TestCase):
+    def test_card_allocation_without_compute_process(self):
+        allocations = server.gpu_allocations(
+            "JobId=12 JobName=train\n   Nodes=GPU0 CPU_IDs=1 Mem=512 GRES=gpu:3(IDX:0,2-3)")
+        jobs = [dict(job_id="12", name="train", state="RUNNING", node_or_reason="gpu0",
+                     user="alice", gpu_count=3)]
+        gpus = [dict(index=i, processes=[], util_percent=0) for i in range(4)]
+        gpus[2]["processes"] = [dict(job_id="12")]
+        slurm = dict(jobs=jobs, allocations=allocations)
+        server.build_gpu_nodes([dict(name="gpu0", gpus=gpus)], slurm, dict(nodes=["gpu0"]))
+        self.assertEqual([g["status"] for g in gpus], ["allocated", "idle", "active", "allocated"])
+        self.assertEqual(gpus[0]["allocated_jobs"][0]["user"], "alice")
+        slurm["allocations"] = None
+        server.build_gpu_nodes([dict(name="gpu0", gpus=gpus)], slurm, dict(nodes=["gpu0"]))
+        self.assertEqual(gpus[0]["status"], "unknown")
+
+    def test_pid_lookup_fills_only_missing_job_ids(self):
+        metadata = server.parse_gpu_process_meta(
+            "100|alice|Alice|12\n101|alice|Alice|",
+            "PID JOBID STEPID\n100 99 batch\n101 12 batch\n102 14 0",
+        )
+        self.assertEqual([metadata[p]["job_id"] for p in (100, 101, 102)], ["12", "12", "14"])
+
     def test_partial_node_details_preserve_sinfo(self):
         merged = server.merge_slurm_nodes(
             {"gpu0": {"state": "drained", "memory_mb": 8192, "cpus": {"total": 16}}},
